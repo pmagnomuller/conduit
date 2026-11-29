@@ -42,6 +42,40 @@ Forced routing persists in `state.json` across restarts. Pinning `anthropic`
 suppresses failover (quota errors surface raw); pinning `glm`/`deepseek` pins
 every request to that provider with the model you choose.
 
+### Failover order
+
+`[breaker] failover_provider` picks the first tier after Anthropic quota:
+
+| value | OPEN-breaker chain |
+|---|---|
+| `glm` (default) | GLM → DeepSeek (only if GLM returns 401/403/408/429/5xx or is unreachable) |
+| `deepseek` | DeepSeek directly; GLM is never contacted. Needs `DEEPSEEK_API_KEY`, else degrades to `glm` |
+
+**Real limits only.** A 429 fails over only when it carries Anthropic's unified
+rate-limit headers (a real plan limit). A bare `rate_limit_error` without them
+is a capacity blip and surfaces as-is. The opt-in
+`treat_headerless_429_as_quota = true` additionally requires the plan windows
+(`quota-axi`, see Spend tab) to show <= 3% remaining; with quota-axi missing or
+room left it never fails over.
+
+**One failover model.** Every failover request goes to
+`[deepseek] failover_model` (default `deepseek-v4-flash`) whatever Claude model
+was requested - no Pro, no GLM. Change it with `failover_model = "..."` in
+`config.toml` or `CONDUIT_FAILOVER_MODEL=...`, then restart
+(`./start.sh`). Jev picks and pins use their own model.
+
+**Jev plan-first.** `[jev] plan_first = true` (default): while Claude has
+capacity jev offers Claude models only. When Claude is really out (breaker
+OPEN) jev is bypassed and the failover model serves. `plan_first = false`
+restores the all-provider catalog.
+
+Set the order in `config.toml` or with `CLAUDE_GLM_GATEWAY_FAILOVER_PROVIDER=deepseek`,
+then restart. It only applies in `auto` (and jev fail-open); **`pinned` mode,
+including the `forced_provider: anthropic` pin, suppresses failover** - quota
+errors surface raw. Re-enable with `conduitctl route auto`. Every request
+served by the failover tier, including those after the breaker is already
+OPEN, is logged with `failover: true` in `usage.jsonl` and the request log.
+
 ### Spend tab
 
 The **Spend** tab shows what your AI traffic costs, refreshed every 10 s:
@@ -112,9 +146,9 @@ falls back to `curl` + `jq` when it is not.
 
 | mode | behaviour |
 |---|---|
-| `auto` (default) | Anthropic; breaker OPEN → GLM → DeepSeek. Today's behaviour. |
-| `pinned` | Every request to the provider/model you pinned (`forced_provider`/`forced_model`). Breaker ignored. |
-| `jev` | Per call, ask **Jev** (TypeSafe System One) to pick the best-suited provider+model from the catalog — capability-first, across all three providers. Breaker still wins. Off unless `TYPESAFE_API_KEY` is set. |
+| `auto` (default) | Anthropic; breaker OPEN → the failover tier (`[breaker] failover_provider`, default `glm`, falls to DeepSeek if GLM fails; `deepseek` goes straight to DeepSeek). |
+| `pinned` | Every request to the provider/model you pinned. The pin is `{"provider":"…","model":"…"}` to `POST /_gateway/route` (persisted in `state.json` and shown as `forced_provider`/`forced_model` in `GET /_gateway/route`). Breaker ignored; failover suppressed. |
+| `jev` | Per call, ask **Jev** (TypeSafe System One) to pick the best-suited provider+model from the catalog — capability-first. With `plan_first` (default) only Claude models are offered until Claude is really out, then the failover model serves; `plan_first = false` offers all three providers. Off unless `TYPESAFE_API_KEY` is set. |
 
 Switch in the UI (mode selector) or from Claude Code:
 
@@ -440,6 +474,8 @@ breaker. Details: [`FINDINGS.md`](./FINDINGS.md).
 | `CLAUDE_GLM_GATEWAY_LISTEN` | no | Override `listen` |
 | `CLAUDE_GLM_GATEWAY_STATE_PATH` | no | Breaker state file |
 | `CLAUDE_GLM_GATEWAY_CAPTURE_PATH` | no | Upstream error JSONL |
+| `CLAUDE_GLM_GATEWAY_FAILOVER_PROVIDER` | no | `glm` or `deepseek`: first failover tier on Anthropic quota (overrides `[breaker] failover_provider`) |
+| `CONDUIT_FAILOVER_MODEL` | no | DeepSeek model used for every quota failover (default `deepseek-v4-flash`) |
 | `CONDUIT_NOTIFY` | no | Set to `0` to disable all failover notices |
 | `CONDUIT_CHAT_NOTICE` | no | Set to `0` to disable in-chat notice |
 | `CONDUIT_DESKTOP_NOTIFY` | no | Set to `0` to disable desktop toast |

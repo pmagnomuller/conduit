@@ -51,6 +51,17 @@ type Decider interface {
 // logRequest can report it regardless of which serve* path handled the call.
 type decisionKey struct{}
 
+// openFailoverKey marks a request served by the failover tier because the
+// Anthropic breaker was already OPEN (not because this request hit the quota
+// error). The chat notice and failover counter stay one-shot on the tripping
+// request; the usage ledger and request log still flag every such request.
+type openFailoverKey struct{}
+
+// servedByFailover reports whether the tier answering r is a failover tier.
+func servedByFailover(r *http.Request, failover bool) bool {
+	return failover || r.Context().Value(openFailoverKey{}) != nil
+}
+
 type Gateway struct {
 	cfg     config.Config
 	breaker *breaker.Breaker
@@ -416,7 +427,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// so honouring the pick would leave the entry stuck in PROBE (status and UI
 	// reporting probe forever). Hand the probe to Anthropic with the requested
 	// model and no decision header, exactly as auto mode would.
-	if g.breaker.Mode() == route.ModeJev && state != breaker.Probe && g.jevEnabled() && model != "" && r.Method == http.MethodPost {
+	if g.breaker.Mode() == route.ModeJev && state != breaker.Probe && !(g.cfg.Jev.PlanFirst && state == breaker.Open) && g.jevEnabled() && model != "" && r.Method == http.MethodPost {
 		// Candidate filtering is read-only: it must not transition, persist or
 		// log breaker state for models this call may never reach.
 		cands := g.jevCandidates(model, g.breaker.State(anthropicUpstream, model, time.Now()))
@@ -461,6 +472,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	switch state {
 	case breaker.Open:
+		r = r.WithContext(context.WithValue(r.Context(), openFailoverKey{}, true))
 		g.serveFailover(w, r, body, model, start, false, "")
 		return
 	case breaker.Probe:
@@ -483,6 +495,11 @@ func (g *Gateway) jevCandidates(model string, requested breaker.State) []route.C
 	out := make([]route.Candidate, 0, len(full))
 	now := time.Now()
 	for _, c := range full {
+		// Plan-first: while Claude has capacity only Claude models are offered.
+		// (When it is really out the breaker is OPEN and jev is bypassed.)
+		if g.cfg.Jev.PlanFirst && c.Provider != "anthropic" {
+			continue
+		}
 		switch c.Provider {
 		case "anthropic":
 			if requested == breaker.Open {
@@ -569,6 +586,15 @@ func (g *Gateway) serveAnthropic(w http.ResponseWriter, r *http.Request, body []
 
 		class := classify.ClassifyAnthropic(resp.StatusCode, resp.Header, respBody, g.cfg.Breaker.TreatHeaderless429AsQuota)
 		_ = g.capture.Write(capture.FromResponse("anthropic", r.Method, r.URL.Path, upstreamModel, resp.StatusCode, resp.Header, respBody, class.Reason))
+
+		// A bare rate_limit_error (no unified headers) is only a plan limit when
+		// the plan windows confirm it; otherwise it is a capacity blip and must
+		// not flip traffic to the failover tier.
+		if class.Kind == classify.Quota && class.Reason == "429_no_unified_headers_as_quota" {
+			if exhausted, known := g.spend.PlanExhausted(r.Context()); !(known && exhausted) {
+				class = classify.Result{Kind: classify.Transient, Reason: "429_no_unified_headers_plan_not_exhausted"}
+			}
+		}
 
 		switch class.Kind {
 		case classify.Quota:
@@ -675,7 +701,7 @@ func (g *Gateway) serveGLM(w http.ResponseWriter, r *http.Request, body []byte, 
 	// Chat notice on the failover turn (and only when enabled) so Claude Code
 	// surfaces the switch inside the conversation.
 	announceChat := failover && notify.ChatNoticeEnabled() && resp.StatusCode >= 200 && resp.StatusCode < 300
-	g.writeUpstream(w, resp, respBody, "glm", announceChat, announce.DefaultNotice, g.spendRecorder("glm", model, glmModel, failover, body))
+	g.writeUpstream(w, resp, respBody, "glm", announceChat, announce.DefaultNotice, g.spendRecorder("glm", model, glmModel, servedByFailover(r, failover), body))
 	g.logRequest(r, model, glmModel, "glm", resp.StatusCode, start, failover)
 }
 
@@ -717,10 +743,7 @@ func (g *Gateway) failoverProvider() string {
 // model id, honoring the configured failover provider.
 func (g *Gateway) failoverModelFor(anthropicModel string) string {
 	if g.failoverProvider() == "deepseek" {
-		if m, ok := g.cfg.MapModelDeepSeek(anthropicModel); ok {
-			return m
-		}
-		return anthropicModel
+		return g.cfg.FailoverModelDeepSeek()
 	}
 	return g.glmModelFor(anthropicModel)
 }
@@ -756,6 +779,12 @@ func shouldFallToDeepSeek(status int) bool {
 	return status >= 500
 }
 
+// isFailoverReason reports whether a DeepSeek call is a quota failover (always
+// the configured failover model) rather than a jev pick, pin or local token.
+func isFailoverReason(reason string) bool {
+	return reason == "quota" || strings.HasPrefix(reason, "glm_")
+}
+
 // tryDeepSeek serves the request from the DeepSeek tier when configured.
 // Returns false (untouched) when the tier is disabled; the caller must then
 // surface its own error.
@@ -771,6 +800,9 @@ func (g *Gateway) tryDeepSeek(w http.ResponseWriter, r *http.Request, body []byt
 // model map; "" uses the configured mapping (and ForcedModel when pinned).
 func (g *Gateway) serveDeepSeek(w http.ResponseWriter, r *http.Request, body []byte, model string, start time.Time, failover bool, reason string, modelOverride string) {
 	dsModel := modelOverride
+	if dsModel == "" && isFailoverReason(reason) {
+		dsModel = g.cfg.FailoverModelDeepSeek()
+	}
 	if dsModel == "" {
 		var ok bool
 		dsModel, ok = g.cfg.MapModelDeepSeek(model)
@@ -802,7 +834,7 @@ func (g *Gateway) serveDeepSeek(w http.ResponseWriter, r *http.Request, body []b
 	}
 	g.metrics.IncDeepSeek()
 	announceChat := failover && notify.ChatNoticeEnabled() && resp.StatusCode >= 200 && resp.StatusCode < 300
-	g.writeUpstream(w, resp, respBody, "deepseek", announceChat, announce.DeepSeekNotice, g.spendRecorder("deepseek", model, dsModel, failover, body))
+	g.writeUpstream(w, resp, respBody, "deepseek", announceChat, announce.DeepSeekNotice, g.spendRecorder("deepseek", model, dsModel, servedByFailover(r, failover), body))
 	g.logRequest(r, model, dsModel, "deepseek", resp.StatusCode, start, failover)
 }
 
@@ -1018,7 +1050,7 @@ func (g *Gateway) logRequest(r *http.Request, model, upstreamModel, provider str
 		"provider", provider,
 		"status", status,
 		"duration_ms", time.Since(start).Milliseconds(),
-		"failover", failover,
+		"failover", servedByFailover(r, failover),
 		"mode", string(g.breaker.Mode()),
 	}
 	if src, ok := r.Context().Value(decisionKey{}).(string); ok && src != "" {
