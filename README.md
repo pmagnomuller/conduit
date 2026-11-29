@@ -129,7 +129,7 @@ falls back to `curl` + `jq` when it is not.
 | mode | behaviour |
 |---|---|
 | `auto` (default) | Anthropic; breaker OPEN → the failover tier (`[breaker] failover_provider`, default `glm`, falls to DeepSeek if GLM fails; `deepseek` goes straight to DeepSeek). |
-| `pinned` | Every request to the provider/model you pinned (`forced_provider`/`forced_model`). Breaker ignored. |
+| `pinned` | Every request to the provider/model you pinned. The pin is `{"provider":"…","model":"…"}` to `POST /_gateway/route` (persisted in `state.json` and shown as `forced_provider`/`forced_model` in `GET /_gateway/route`). Breaker ignored; failover suppressed. |
 | `jev` | Per call, ask **Jev** (TypeSafe System One) to pick the best-suited provider+model from the catalog — capability-first, across all three providers. Breaker still wins. Off unless `TYPESAFE_API_KEY` is set. |
 
 Switch in the UI (mode selector) or from Claude Code:
