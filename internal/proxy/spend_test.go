@@ -213,3 +213,37 @@ func TestSpendEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// failover_provider = "deepseek" with the breaker already OPEN (the steady
+// state after a quota hit): Anthropic and GLM are never contacted, DeepSeek
+// serves, and the ledger and /_gateway/spend record a metered failover.
+func TestSpendRecordsOpenBreakerFailoverDirectToDeepSeek(t *testing.T) {
+	f := &fakeUpstreams{withSpend: true, enableDeepSeek: true, failoverProvider: "deepseek"}
+	f.anthropic = func(w http.ResponseWriter, r *http.Request) { t.Error("anthropic must not be contacted while OPEN") }
+	f.glm = func(w http.ResponseWriter, r *http.Request) { t.Error("glm must not be contacted when failover_provider is deepseek") }
+	f.deepseek = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"id":"ds_2","type":"message","model":"deepseek-v4-flash","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1000000,"output_tokens":0}}`))
+	}
+	srv, br, dir := newGateway(t, f)
+	now := time.Now()
+	br.Open("anthropic", "claude-opus-5", "test_quota", now.Add(time.Hour), now)
+
+	res := post(t, srv.URL+"/v1/messages", []byte(`{"model":"claude-opus-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`), fakeToken)
+	got, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || res.Header.Get("X-Conduit-Provider") != "deepseek" {
+		t.Fatalf("status %d provider %q body %s", res.StatusCode, res.Header.Get("X-Conduit-Provider"), got)
+	}
+	if f.anthropicHits.Load() != 0 || f.glmHits.Load() != 0 || f.deepSeekHits.Load() != 1 {
+		t.Fatalf("hits anthropic=%d glm=%d deepseek=%d", f.anthropicHits.Load(), f.glmHits.Load(), f.deepSeekHits.Load())
+	}
+	r := readLedger(t, dir, 1)[0]
+	if r.Provider != "deepseek" || r.UpstreamModel != "deepseek-v4-flash" || !r.Failover || r.Billing != usage.BillingMetered {
+		t.Fatalf("record: %+v", r)
+	}
+	if sp := getSpend(t, srv.URL); sp.DeepSeekFailovers != 1 {
+		t.Fatalf("spend: %+v", sp)
+	}
+}

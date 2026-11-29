@@ -42,6 +42,22 @@ Forced routing persists in `state.json` across restarts. Pinning `anthropic`
 suppresses failover (quota errors surface raw); pinning `glm`/`deepseek` pins
 every request to that provider with the model you choose.
 
+### Failover order
+
+`[breaker] failover_provider` picks the first tier after Anthropic quota:
+
+| value | OPEN-breaker chain |
+|---|---|
+| `glm` (default) | GLM → DeepSeek (only if GLM returns 401/403/408/429/5xx or is unreachable) |
+| `deepseek` | DeepSeek directly; GLM is never contacted. Needs `DEEPSEEK_API_KEY`, else degrades to `glm` |
+
+Set it in `config.toml` or with `CLAUDE_GLM_GATEWAY_FAILOVER_PROVIDER=deepseek`,
+then restart. It only applies in `auto` (and jev fail-open); **`pinned` mode,
+including the `forced_provider: anthropic` pin, suppresses failover** - quota
+errors surface raw. Re-enable with `conduitctl route auto`. Every request
+served by the failover tier, including those after the breaker is already
+OPEN, is logged with `failover: true` in `usage.jsonl` and the request log.
+
 ### Spend tab
 
 The **Spend** tab shows what your AI traffic costs, refreshed every 10 s:
@@ -112,7 +128,7 @@ falls back to `curl` + `jq` when it is not.
 
 | mode | behaviour |
 |---|---|
-| `auto` (default) | Anthropic; breaker OPEN → GLM → DeepSeek. Today's behaviour. |
+| `auto` (default) | Anthropic; breaker OPEN → the failover tier (`[breaker] failover_provider`, default `glm`, falls to DeepSeek if GLM fails; `deepseek` goes straight to DeepSeek). |
 | `pinned` | Every request to the provider/model you pinned (`forced_provider`/`forced_model`). Breaker ignored. |
 | `jev` | Per call, ask **Jev** (TypeSafe System One) to pick the best-suited provider+model from the catalog — capability-first, across all three providers. Breaker still wins. Off unless `TYPESAFE_API_KEY` is set. |
 
@@ -440,6 +456,7 @@ breaker. Details: [`FINDINGS.md`](./FINDINGS.md).
 | `CLAUDE_GLM_GATEWAY_LISTEN` | no | Override `listen` |
 | `CLAUDE_GLM_GATEWAY_STATE_PATH` | no | Breaker state file |
 | `CLAUDE_GLM_GATEWAY_CAPTURE_PATH` | no | Upstream error JSONL |
+| `CLAUDE_GLM_GATEWAY_FAILOVER_PROVIDER` | no | `glm` or `deepseek`: first failover tier on Anthropic quota (overrides `[breaker] failover_provider`) |
 | `CONDUIT_NOTIFY` | no | Set to `0` to disable all failover notices |
 | `CONDUIT_CHAT_NOTICE` | no | Set to `0` to disable in-chat notice |
 | `CONDUIT_DESKTOP_NOTIFY` | no | Set to `0` to disable desktop toast |

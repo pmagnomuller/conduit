@@ -51,6 +51,17 @@ type Decider interface {
 // logRequest can report it regardless of which serve* path handled the call.
 type decisionKey struct{}
 
+// openFailoverKey marks a request served by the failover tier because the
+// Anthropic breaker was already OPEN (not because this request hit the quota
+// error). The chat notice and failover counter stay one-shot on the tripping
+// request; the usage ledger and request log still flag every such request.
+type openFailoverKey struct{}
+
+// servedByFailover reports whether the tier answering r is a failover tier.
+func servedByFailover(r *http.Request, failover bool) bool {
+	return failover || r.Context().Value(openFailoverKey{}) != nil
+}
+
 type Gateway struct {
 	cfg     config.Config
 	breaker *breaker.Breaker
@@ -461,6 +472,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	switch state {
 	case breaker.Open:
+		r = r.WithContext(context.WithValue(r.Context(), openFailoverKey{}, true))
 		g.serveFailover(w, r, body, model, start, false, "")
 		return
 	case breaker.Probe:
@@ -675,7 +687,7 @@ func (g *Gateway) serveGLM(w http.ResponseWriter, r *http.Request, body []byte, 
 	// Chat notice on the failover turn (and only when enabled) so Claude Code
 	// surfaces the switch inside the conversation.
 	announceChat := failover && notify.ChatNoticeEnabled() && resp.StatusCode >= 200 && resp.StatusCode < 300
-	g.writeUpstream(w, resp, respBody, "glm", announceChat, announce.DefaultNotice, g.spendRecorder("glm", model, glmModel, failover, body))
+	g.writeUpstream(w, resp, respBody, "glm", announceChat, announce.DefaultNotice, g.spendRecorder("glm", model, glmModel, servedByFailover(r, failover), body))
 	g.logRequest(r, model, glmModel, "glm", resp.StatusCode, start, failover)
 }
 
@@ -802,7 +814,7 @@ func (g *Gateway) serveDeepSeek(w http.ResponseWriter, r *http.Request, body []b
 	}
 	g.metrics.IncDeepSeek()
 	announceChat := failover && notify.ChatNoticeEnabled() && resp.StatusCode >= 200 && resp.StatusCode < 300
-	g.writeUpstream(w, resp, respBody, "deepseek", announceChat, announce.DeepSeekNotice, g.spendRecorder("deepseek", model, dsModel, failover, body))
+	g.writeUpstream(w, resp, respBody, "deepseek", announceChat, announce.DeepSeekNotice, g.spendRecorder("deepseek", model, dsModel, servedByFailover(r, failover), body))
 	g.logRequest(r, model, dsModel, "deepseek", resp.StatusCode, start, failover)
 }
 
@@ -1018,7 +1030,7 @@ func (g *Gateway) logRequest(r *http.Request, model, upstreamModel, provider str
 		"provider", provider,
 		"status", status,
 		"duration_ms", time.Since(start).Milliseconds(),
-		"failover", failover,
+		"failover", servedByFailover(r, failover),
 		"mode", string(g.breaker.Mode()),
 	}
 	if src, ok := r.Context().Value(decisionKey{}).(string); ok && src != "" {
