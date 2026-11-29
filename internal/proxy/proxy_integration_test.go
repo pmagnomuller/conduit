@@ -48,6 +48,12 @@ type fakeUpstreams struct {
 	proactiveUtilization float64
 	// decider, when set, is injected as the jev router (nil = jev disabled).
 	decider proxy.Decider
+	// jevAllProviders turns plan_first off so jev may offer GLM/DeepSeek.
+	jevAllProviders bool
+	// quotaJSON, with withSpend, is the quota-axi output the plan check reads.
+	quotaJSON string
+	// failoverModel sets cfg.DeepSeek.FailoverModel ("" = default flash).
+	failoverModel string
 	// withSpend attaches the usage ledger at <dir>/usage.jsonl; spendOpts
 	// tunes it (a nil Notify is replaced by a no-op).
 	withSpend bool
@@ -135,6 +141,12 @@ func newGateway(t *testing.T, f *fakeUpstreams) (*httptest.Server, *breaker.Brea
 		cfg.Breaker.TreatHeaderless429AsQuota = true
 	}
 	cfg.Breaker.ProactiveUtilization = f.proactiveUtilization
+	if f.jevAllProviders {
+		cfg.Jev.PlanFirst = false
+	}
+	if f.failoverModel != "" {
+		cfg.DeepSeek.FailoverModel = f.failoverModel
+	}
 	cfg.Paths.StatePath = statePath
 	cfg.Log.CapturePath = capturePath
 	cfg.Log.CaptureUpstreamErrors = true
@@ -159,6 +171,10 @@ func newGateway(t *testing.T, f *fakeUpstreams) (*httptest.Server, *breaker.Brea
 		}
 		f.spend = usage.NewService(cfg, f.spendOpts)
 		t.Cleanup(func() { _ = f.spend.Close() })
+		if f.quotaJSON != "" {
+			qj := f.quotaJSON
+			f.spend.SetQuotaClient(&usage.QuotaClient{Enabled: true, Run: func(context.Context) ([]byte, error) { return []byte(qj), nil }})
+		}
 		gw.SetSpend(f.spend)
 	}
 
@@ -667,7 +683,7 @@ func TestPreStream429FailsOverToDeepSeekWhenConfigured(t *testing.T) {
 }
 
 func TestHeaderless429FailsOverWhenOptIn(t *testing.T) {
-	f := &fakeUpstreams{enableDeepSeek: true, failoverProvider: "deepseek", treatHeaderless429: true}
+	f := &fakeUpstreams{enableDeepSeek: true, failoverProvider: "deepseek", treatHeaderless429: true, withSpend: true, quotaJSON: quotaFixture(0)}
 	f.anthropic = func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(429)
@@ -1516,7 +1532,7 @@ func TestJevRoutesGLMWithChosenModel(t *testing.T) {
 
 func TestJevRoutesDeepSeekWithChosenModel(t *testing.T) {
 	d := newFakeDecider("deepseek", "deepseek-v4-flash")
-	f := &fakeUpstreams{decider: d, enableDeepSeek: true}
+	f := &fakeUpstreams{decider: d, enableDeepSeek: true, jevAllProviders: true}
 	f.anthropic = func(w http.ResponseWriter, r *http.Request) { t.Error("anthropic must not be hit") }
 	f.glm = func(w http.ResponseWriter, r *http.Request) { t.Error("glm must not be hit") }
 	srv, br, _ := newGateway(t, f)
@@ -1714,7 +1730,7 @@ func TestJevFailOpenFallsToAuto(t *testing.T) {
 
 func TestJevDropsAnthropicWhileBreakerOpen(t *testing.T) {
 	d := newFakeDecider("glm", "glm-5.3")
-	f := &fakeUpstreams{decider: d}
+	f := &fakeUpstreams{decider: d, jevAllProviders: true}
 	f.anthropic = func(w http.ResponseWriter, r *http.Request) { t.Error("anthropic must not be hit while OPEN") }
 	f.glm = okJSON("glm")
 	srv, br, _ := newGateway(t, f)
@@ -2241,5 +2257,120 @@ func TestProactivePlanWindowNearFullFailsOverToDeepSeek(t *testing.T) {
 				t.Fatalf("anthropic=%d deepseek=%d", f.anthropicHits.Load(), f.deepSeekHits.Load())
 			}
 		})
+	}
+}
+
+func quotaFixture(pctRemaining int) string {
+	return fmt.Sprintf(`{"providers":[{"provider":"claude","plan":"team","windows":[{"id":"five_hour","label":"session","kind":"session","percentRemaining":%d},{"id":"seven_day","label":"week","kind":"weekly","percentRemaining":72}]}]}`, pctRemaining)
+}
+
+const headerless429 = `{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}`
+
+// A headerless 429 with plan windows that still have room is a capacity blip:
+// no breaker, no failover, the 429 surfaces and DeepSeek is never contacted.
+func TestHeaderless429WithPlanCapacityDoesNotFailover(t *testing.T) {
+	f := &fakeUpstreams{enableDeepSeek: true, failoverProvider: "deepseek", treatHeaderless429: true, withSpend: true, quotaJSON: quotaFixture(74)}
+	f.anthropic = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte(headerless429))
+	}
+	f.glm = func(w http.ResponseWriter, r *http.Request) { t.Error("glm must not be called") }
+	f.deepseek = func(w http.ResponseWriter, r *http.Request) { t.Error("deepseek must not be called") }
+	srv, br, _ := newGateway(t, f)
+	res := post(t, srv.URL+"/v1/messages", []byte(`{"model":"claude-opus-5","max_tokens":1,"messages":[{"role":"user","content":"x"}]}`), fakeToken)
+	res.Body.Close()
+	if res.StatusCode != 429 || res.Header.Get("X-Conduit-Provider") != "anthropic" {
+		t.Fatalf("status=%d provider=%q", res.StatusCode, res.Header.Get("X-Conduit-Provider"))
+	}
+	if st := br.Decide("anthropic", "claude-opus-5", time.Now()); st != breaker.Closed {
+		t.Fatalf("breaker=%s, want CLOSED", st)
+	}
+}
+
+// Quota-source unavailable: a headerless 429 is not proof of a plan limit.
+func TestHeaderless429WithoutQuotaSourceDoesNotFailover(t *testing.T) {
+	f := &fakeUpstreams{enableDeepSeek: true, failoverProvider: "deepseek", treatHeaderless429: true}
+	f.anthropic = func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte(headerless429))
+	}
+	f.deepseek = func(w http.ResponseWriter, r *http.Request) { t.Error("deepseek must not be called") }
+	srv, br, _ := newGateway(t, f)
+	res := post(t, srv.URL+"/v1/messages", []byte(`{"model":"claude-opus-5","max_tokens":1,"messages":[{"role":"user","content":"x"}]}`), fakeToken)
+	res.Body.Close()
+	if res.StatusCode != 429 {
+		t.Fatalf("status=%d", res.StatusCode)
+	}
+	if st := br.Decide("anthropic", "claude-opus-5", time.Now()); st != breaker.Closed {
+		t.Fatalf("breaker=%s", st)
+	}
+}
+
+// On a real limit every Claude model fails over to the single configured
+// failover model, never the per-Claude-model map entry.
+func TestFailoverUsesConfiguredFailoverModelForEveryClaudeModel(t *testing.T) {
+	for _, tc := range []struct{ requested, failoverModel, want string }{
+		{"claude-opus-5-5", "", "deepseek-v4-flash"},
+		{"claude-haiku-4-5", "", "deepseek-v4-flash"},
+		{"claude-something-new", "", "deepseek-v4-flash"},
+		{"claude-opus-5-5", "deepseek-v4-pro", "deepseek-v4-pro"},
+		{"claude-sonnet-5", "deepseek-v4-pro", "deepseek-v4-pro"},
+	} {
+		f := &fakeUpstreams{enableDeepSeek: true, failoverProvider: "deepseek", failoverModel: tc.failoverModel}
+		f.anthropic = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte(headerless429))
+		}
+		f.deepseek = okJSON("ds")
+		srv, _, _ := newGateway(t, f)
+		res := post(t, srv.URL+"/v1/messages", []byte(`{"model":"`+tc.requested+`","max_tokens":1,"messages":[{"role":"user","content":"x"}]}`), fakeToken)
+		res.Body.Close()
+		if res.Header.Get("X-Conduit-Provider") != "deepseek" {
+			t.Fatalf("%s: provider=%q", tc.requested, res.Header.Get("X-Conduit-Provider"))
+		}
+		f.mu.Lock()
+		var m map[string]any
+		_ = json.Unmarshal(f.deepSeekBodies[0], &m)
+		f.mu.Unlock()
+		if m["model"] != tc.want {
+			t.Fatalf("%s/%q: model=%v want %s", tc.requested, tc.failoverModel, m["model"], tc.want)
+		}
+	}
+}
+
+// Plan-first: with Claude healthy jev sees only Claude candidates.
+func TestJevPlanFirstOffersOnlyClaudeWhileHealthy(t *testing.T) {
+	d := newFakeDecider("anthropic", "claude-sonnet-5")
+	f := &fakeUpstreams{decider: d, enableDeepSeek: true}
+	f.anthropic = okJSON("anthropic")
+	f.glm = func(w http.ResponseWriter, r *http.Request) { t.Error("glm must not be hit") }
+	srv, br, _ := newGateway(t, f)
+	br.SetMode(route.ModeJev)
+	res := post(t, srv.URL+"/v1/messages", []byte(jevReq), fakeToken)
+	res.Body.Close()
+	cands := d.lastCandidates()
+	if len(cands) == 0 || hasProvider(cands, "glm") || hasProvider(cands, "deepseek") {
+		t.Fatalf("candidates must be Claude only: %v", cands)
+	}
+}
+
+// Plan-first: when Claude is really out (breaker OPEN) jev is bypassed and the
+// failover tier serves with the failover model.
+func TestJevPlanFirstBypassesJevWhenClaudeOut(t *testing.T) {
+	d := newFakeDecider("glm", "glm-5.3")
+	f := &fakeUpstreams{decider: d, enableDeepSeek: true, failoverProvider: "deepseek"}
+	f.anthropic = func(w http.ResponseWriter, r *http.Request) { t.Error("anthropic must not be hit while OPEN") }
+	f.glm = func(w http.ResponseWriter, r *http.Request) { t.Error("glm must not be hit") }
+	f.deepseek = okJSON("ds")
+	srv, br, _ := newGateway(t, f)
+	br.SetMode(route.ModeJev)
+	br.Open("anthropic", "claude-opus-5", "test", time.Now().Add(time.Hour), time.Now())
+	res := post(t, srv.URL+"/v1/messages", []byte(jevReq), fakeToken)
+	res.Body.Close()
+	if res.Header.Get("X-Conduit-Provider") != "deepseek" || len(d.lastCandidates()) != 0 {
+		t.Fatalf("provider=%q cands=%v", res.Header.Get("X-Conduit-Provider"), d.lastCandidates())
 	}
 }

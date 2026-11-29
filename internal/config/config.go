@@ -62,6 +62,10 @@ type DeepSeekConfig struct {
 	APIKeyEnv    string            `toml:"api_key_env"`
 	DefaultModel string            `toml:"default_model"`
 	ModelMap     map[string]string `toml:"model_map"`
+	// FailoverModel is the one model every quota failover request is sent to,
+	// whatever Claude model was requested. Jev picks and pinned routing use
+	// ModelMap/their own model instead.
+	FailoverModel string `toml:"failover_model"`
 }
 
 type BreakerConfig struct {
@@ -123,6 +127,10 @@ type JevConfig struct {
 	// classifier = false in TOML is honoured, because Load unmarshals onto
 	// the Default() value and go-toml leaves absent fields untouched.
 	Classifier bool `toml:"classifier"`
+	// PlanFirst keeps jev mode on Claude models until Claude is really out
+	// (breaker OPEN for the requested model): GLM and DeepSeek are never
+	// offered while the plan has capacity. Defaults to true.
+	PlanFirst bool `toml:"plan_first"`
 }
 
 // Switch-cost defaults; see JevConfig.
@@ -274,7 +282,8 @@ func Default() Config {
 		DeepSeek: DeepSeekConfig{
 			BaseURL:      "https://api.deepseek.com/anthropic",
 			APIKeyEnv:    "DEEPSEEK_API_KEY",
-			DefaultModel: "deepseek-v4-flash",
+			DefaultModel:  "deepseek-v4-flash",
+			FailoverModel: "deepseek-v4-flash",
 			ModelMap: map[string]string{
 				"claude-fable-5-1": "deepseek-v4-flash",
 				"claude-opus-5-5":  "deepseek-v4-flash",
@@ -312,6 +321,7 @@ func Default() Config {
 			// The complexity classifier is on unless the operator opts out;
 			// go-toml leaves this true when the TOML file omits the key.
 			Classifier: true,
+			PlanFirst:  true,
 			// GLM (z.ai) and DeepSeek are third-party endpoints whose data
 			// handling we do not control; secret-adjacent turns skip them.
 			RestrictSensitive:   true,
@@ -583,6 +593,9 @@ func applyEnv(cfg *Config) {
 			cfg.Breaker.ProactiveThreshold = n
 		}
 	}
+	if v := os.Getenv("CONDUIT_FAILOVER_MODEL"); v != "" {
+		cfg.DeepSeek.FailoverModel = v
+	}
 	if v := os.Getenv("CLAUDE_GLM_GATEWAY_FAILOVER_PROVIDER"); v != "" {
 		cfg.Breaker.FailoverProvider = v
 	}
@@ -617,6 +630,17 @@ func (c Config) FallbackOpenDuration() time.Duration {
 // MapModel returns the GLM model ID for an Anthropic model ID.
 func (c Config) MapModel(anthropicModel string) (string, bool) {
 	return mapModel(c.GLM.DefaultModel, c.GLM.ModelMap, anthropicModel)
+}
+
+// FailoverModelDeepSeek is the DeepSeek model used for every quota failover.
+func (c Config) FailoverModelDeepSeek() string {
+	if c.DeepSeek.FailoverModel != "" {
+		return c.DeepSeek.FailoverModel
+	}
+	if c.DeepSeek.DefaultModel != "" {
+		return c.DeepSeek.DefaultModel
+	}
+	return "deepseek-v4-flash"
 }
 
 // MapModelDeepSeek returns the DeepSeek model ID for an Anthropic model ID.

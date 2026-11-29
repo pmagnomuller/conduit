@@ -31,7 +31,11 @@ default_model = "glm-5.3"
 base_url = "https://api.deepseek.com/anthropic"
 api_key_env = "DEEPSEEK_API_KEY"
 default_model = "deepseek-v4-flash"
-# Optional: claude-* → deepseek model overrides. Unmapped IDs use default_model.
+# The one model EVERY quota failover request uses, whatever Claude model was
+# requested. Change it here (or CONDUIT_FAILOVER_MODEL) and restart. Jev picks
+# and pinned routing are unaffected; they use their own model.
+failover_model = "deepseek-v4-flash"
+# Optional: claude-* → deepseek model overrides (pinned/local-token routing). Unmapped IDs use default_model.
 # Every Claude tier fails over to v4-flash to keep failover cost low; map a
 # tier to deepseek-v4-pro here to trade cost for quality.
 [deepseek.model_map]
@@ -52,9 +56,10 @@ probe_on_expiry = true
 # "deepseek". DeepSeek requires DEEPSEEK_API_KEY; without it the gateway
 # degrades back to GLM.
 failover_provider = "glm"
-# Opt-in: flip a 429 rate_limit_error WITHOUT unified rate-limit headers from
-# transient (retry, no failover) to quota (open the breaker). Use if your
-# account's plan-quota 429s never carry anthropic-ratelimit-unified-* headers.
+# Opt-in: treat a 429 rate_limit_error WITHOUT unified rate-limit headers as
+# quota (open the breaker) - but only when the Claude plan windows (quota-axi)
+# confirm the plan is really out (<= 3% left). Without quota-axi, or with room
+# left, it stays a transient 429 and never fails over.
 # "not your usage limit" / "temporarily limiting" messages still stay transient.
 treat_headerless_429_as_quota = false
 
@@ -136,6 +141,10 @@ restricted_providers = ["glm", "deepseek"]
 # failure falls to the band's top model instead of plain auto. false
 # reproduces the pre-classifier behaviour exactly.
 classifier = true
+# Plan-first (default true): while Claude has capacity jev offers Claude models
+# only; GLM/DeepSeek never enter the candidates. When Claude is really out the
+# breaker opens and the DeepSeek failover model serves, jev bypassed.
+plan_first = true
 
 # Candidate catalog. Omit to use the built-in default (opus/sonnet/haiku,
 # glm-5.3, glm-5.3-flash, deepseek-v4-flash). Defining any entry replaces

@@ -477,3 +477,23 @@ func TestSpendDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("invalid glm_billing: %v", err)
 	}
 }
+
+func TestFailoverModelAndPlanFirstDefaultsAndOverride(t *testing.T) {
+	t.Setenv("ZAI_API_KEY", "k")
+	d := config.Default()
+	if d.FailoverModelDeepSeek() != "deepseek-v4-flash" || !d.Jev.PlanFirst {
+		t.Fatalf("defaults: failover=%q planFirst=%v", d.FailoverModelDeepSeek(), d.Jev.PlanFirst)
+	}
+	cfg, err := config.Load(writeCfg(t, "listen = \"127.0.0.1:8787\"\n[deepseek]\nfailover_model = \"deepseek-v4-pro\"\n[jev]\nplan_first = false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FailoverModelDeepSeek() != "deepseek-v4-pro" || cfg.Jev.PlanFirst {
+		t.Fatalf("override: failover=%q planFirst=%v", cfg.FailoverModelDeepSeek(), cfg.Jev.PlanFirst)
+	}
+	t.Setenv("CONDUIT_FAILOVER_MODEL", "deepseek-v4-flash")
+	cfg, err = config.Load(writeCfg(t, "listen = \"127.0.0.1:8787\"\n[deepseek]\nfailover_model = \"deepseek-v4-pro\"\n"))
+	if err != nil || cfg.FailoverModelDeepSeek() != "deepseek-v4-flash" {
+		t.Fatalf("env override: %v %q", err, cfg.FailoverModelDeepSeek())
+	}
+}
