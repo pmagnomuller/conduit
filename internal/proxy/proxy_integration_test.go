@@ -1229,6 +1229,7 @@ type fakeDecider struct {
 
 	mu    sync.Mutex
 	seen  [][]route.Candidate
+	costs []route.CostPolicy
 	calls int
 }
 
@@ -1243,10 +1244,11 @@ func (d *fakeDecider) Enabled() bool { return d.enabled }
 
 func (d *fakeDecider) Catalog() []route.Candidate { return config.DefaultCatalog() }
 
-func (d *fakeDecider) Decide(_ context.Context, body []byte, cands []route.Candidate) (route.Decision, bool) {
+func (d *fakeDecider) Decide(_ context.Context, body []byte, cands []route.Candidate, cost route.CostPolicy) (route.Decision, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls++
+	d.costs = append(d.costs, cost)
 	d.seen = append(d.seen, append([]route.Candidate(nil), cands...))
 	if d.pick.Provider == "" {
 		return route.Decision{Source: route.SourceFailOpen, Reason: "scripted"}, false
@@ -1270,6 +1272,15 @@ func (d *fakeDecider) callsCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.calls
+}
+
+func (d *fakeDecider) lastCost() route.CostPolicy {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.costs) == 0 {
+		return ""
+	}
+	return d.costs[len(d.costs)-1]
 }
 
 func (d *fakeDecider) lastCandidates() []route.Candidate {
@@ -2372,5 +2383,50 @@ func TestJevPlanFirstBypassesJevWhenClaudeOut(t *testing.T) {
 	res.Body.Close()
 	if res.Header.Get("X-Conduit-Provider") != "deepseek" || len(d.lastCandidates()) != 0 {
 		t.Fatalf("provider=%q cands=%v", res.Header.Get("X-Conduit-Provider"), d.lastCandidates())
+	}
+}
+
+// POST /_gateway/route sets the jev cost policy with the mode or on its own,
+// rejects it outside jev, and the router receives it on the next call.
+func TestRouteCostPolicy(t *testing.T) {
+	d := newFakeDecider("glm", "glm-5.3-flash")
+	f := &fakeUpstreams{decider: d}
+	f.anthropic = okJSON("anthropic")
+	f.glm = okJSON("glm")
+	srv, br, _ := newGateway(t, f)
+
+	if g := getRoute(t, srv.URL); g["cost_policy"] != "quality" {
+		t.Fatalf("default GET route=%v", g)
+	}
+	code, m := postRoute(t, srv.URL, `{"mode":"jev","cost_policy":"balanced"}`)
+	if code != 200 || m["mode"] != "jev" || m["cost_policy"] != "balanced" {
+		t.Fatalf("jev+balanced: code=%d m=%v", code, m)
+	}
+	res := post(t, srv.URL+"/v1/messages", []byte(jevReq), fakeToken)
+	res.Body.Close()
+	if got := d.lastCost(); got != route.CostBalanced {
+		t.Fatalf("router got policy %q", got)
+	}
+
+	// Policy alone keeps the mode.
+	if code, m := postRoute(t, srv.URL, `{"cost_policy":"budget"}`); code != 200 || m["mode"] != "jev" || m["cost_policy"] != "budget" {
+		t.Fatalf("policy only: code=%d m=%v", code, m)
+	}
+	if br.CostPolicy() != route.CostBudget {
+		t.Fatalf("breaker policy=%s", br.CostPolicy())
+	}
+
+	for _, body := range []string{
+		`{"cost_policy":"cheap"}`,
+		`{"mode":"auto","cost_policy":"budget"}`,
+		`{"provider":"glm","cost_policy":"budget"}`,
+		`{"clear":true,"cost_policy":"budget"}`,
+	} {
+		if code, _ := postRoute(t, srv.URL, body); code != 400 {
+			t.Fatalf("%s: code=%d want 400", body, code)
+		}
+	}
+	if br.CostPolicy() != route.CostBudget || br.Mode() != route.ModeJev {
+		t.Fatalf("rejected posts changed state: %s %s", br.Mode(), br.CostPolicy())
 	}
 }

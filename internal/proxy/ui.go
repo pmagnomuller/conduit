@@ -279,6 +279,14 @@ const uiHTML = `<!doctype html>
 
 <section class="card" id="jevCard" hidden>
   <h2>Jev routing</h2>
+  <div class="row" style="margin-bottom:12px">
+    <div class="seg" role="group" aria-label="jev cost policy" id="policySeg">
+      <button type="button" data-policy="quality" aria-pressed="false" onclick="setPolicy('quality')">Quality</button>
+      <button type="button" data-policy="balanced" aria-pressed="false" onclick="setPolicy('balanced')">Balanced</button>
+      <button type="button" data-policy="budget" aria-pressed="false" onclick="setPolicy('budget')">Budget</button>
+    </div>
+    <span class="muted small" id="policyHelp"></span>
+  </div>
   <details id="catalogBox">
     <summary class="muted small" style="cursor:pointer">catalog (<span id="catCount">0</span> candidates)</summary>
     <table class="cat" style="margin-top:8px">
@@ -472,13 +480,22 @@ function render(s, r) {
   var jc = $('jevCard');
   jc.hidden = !(mode === 'jev' || jev.enabled);
   if (!jc.hidden) renderJev(jev);
+  var policy = r.cost_policy || 'quality';
+  Array.prototype.forEach.call($('policySeg').querySelectorAll('button'), function (b) {
+    b.setAttribute('aria-pressed', String(b.dataset.policy === policy));
+  });
+  $('policyHelp').textContent = {
+    quality: 'strongest model that does the work well; price never shown to Jev',
+    balanced: 'Jev sees list prices; cheapest model that still does the work well',
+    budget: 'cheapest model that can plausibly do it; one complexity band lower'
+  }[policy] || '';
 
   // breaker
   renderBreaker(s);
 
   // curl hint
   var host = s.listen || location.host;
-  var body = mode === 'jev' ? '{"mode":"jev"}'
+  var body = mode === 'jev' ? '{"mode":"jev","cost_policy":"' + (r.cost_policy || 'quality') + '"}'
     : mode === 'pinned' ? '{"provider":"' + fp + '","model":"' + fm + '"}'
     : '{"clear":true}';
   $('curl').textContent = "curl -s -X POST http://" + host + "/_gateway/route \\\n  -H 'content-type: application/json' \\\n  -d '" + body + "'";
@@ -574,6 +591,7 @@ async function setMode(m) {
   $('err').textContent = '';
   if (route) render(gwStatus || {}, route);
 }
+async function setPolicy(p) { await post({cost_policy: p}); }
 async function pin(provider) {
   await post(provider ? {provider: provider, model: ''} : {clear: true});
 }

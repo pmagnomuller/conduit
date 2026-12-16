@@ -127,7 +127,7 @@ func TestDisabledRouter(t *testing.T) {
 	if r.Enabled() {
 		t.Fatal("enabled without key")
 	}
-	if _, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog); ok {
+	if _, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality); ok {
 		t.Fatal("disabled router must return ok=false")
 	}
 	if len(r.Recent(10)) != 0 {
@@ -140,7 +140,7 @@ func TestDisabledRouter(t *testing.T) {
 
 func TestDecideHappyPath(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}, nil)
-	d, ok := r.Decide(context.Background(), userTurn(t, "format this file"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "format this file"), testCatalog, CostQuality)
 	if !ok {
 		t.Fatalf("ok=false: %+v", d)
 	}
@@ -181,7 +181,7 @@ func TestDecideHappyPath(t *testing.T) {
 
 func TestDecideInvalidChoiceFailsOpen(t *testing.T) {
 	r, _ := newTestRouter(t, &jevStub{choice: "openai/gpt-9", lease: LeaseOneCall}, nil)
-	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if ok {
 		t.Fatal("expected ok=false")
 	}
@@ -195,7 +195,7 @@ func TestDecideInvalidChoiceFailsOpen(t *testing.T) {
 
 func TestDecideHTTPErrorRedacted(t *testing.T) {
 	r, _ := newTestRouter(t, &jevStub{status: 500}, nil)
-	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if ok || d.Source != SourceFailOpen {
 		t.Fatalf("decision=%+v ok=%v", d, ok)
 	}
@@ -208,7 +208,7 @@ func TestDecideTimeoutFailsOpen(t *testing.T) {
 	r, _ := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall, delay: 2 * time.Second},
 		func(c *config.JevConfig) { c.TimeoutMS = 100 })
 	start := time.Now()
-	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if ok || d.Source != SourceFailOpen {
 		t.Fatalf("decision=%+v ok=%v", d, ok)
 	}
@@ -218,14 +218,14 @@ func TestDecideTimeoutFailsOpen(t *testing.T) {
 	// Caller cancellation is honoured too.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, ok := r.Decide(ctx, userTurn(t, "x"), testCatalog); ok {
+	if _, ok := r.Decide(ctx, userTurn(t, "x"), testCatalog, CostQuality); ok {
 		t.Fatal("cancelled ctx should fail open")
 	}
 }
 
 func TestDecideNoCandidatesFailsOpen(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash"}, nil)
-	d, ok := r.Decide(context.Background(), userTurn(t, "x"), nil)
+	d, ok := r.Decide(context.Background(), userTurn(t, "x"), nil, CostQuality)
 	if ok || d.Source != SourceFailOpen || d.Reason != "no candidates" {
 		t.Fatalf("decision=%+v ok=%v", d, ok)
 	}
@@ -236,16 +236,16 @@ func TestDecideNoCandidatesFailsOpen(t *testing.T) {
 
 func TestLeaseUserTurnReuse(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "anthropic/claude-sonnet-5", lease: LeaseUserTurn}, nil)
-	d1, ok := r.Decide(context.Background(), userTurn(t, "opening message"), testCatalog)
+	d1, ok := r.Decide(context.Background(), userTurn(t, "opening message"), testCatalog, CostQuality)
 	if !ok || d1.Source != SourceJev {
 		t.Fatalf("d1=%+v", d1)
 	}
 	// Tool continuations reuse regardless of tool set.
-	d2, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog)
+	d2, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality)
 	if !ok || d2.Source != SourceLease || d2.Model != "claude-sonnet-5" || d2.Confidence != 0.83 || d2.Step != StepToolStep {
 		t.Fatalf("d2=%+v", d2)
 	}
-	d3, ok := r.Decide(context.Background(), toolStep(t, "Bash", "Edit"), testCatalog)
+	d3, ok := r.Decide(context.Background(), toolStep(t, "Bash", "Edit"), testCatalog, CostQuality)
 	if !ok || d3.Source != SourceLease {
 		t.Fatalf("d3=%+v", d3)
 	}
@@ -253,7 +253,7 @@ func TestLeaseUserTurnReuse(t *testing.T) {
 		t.Fatalf("jev calls=%d", stub.calls.Load())
 	}
 	// New user turn ends the lease → re-ask.
-	d4, ok := r.Decide(context.Background(), userTurn(t, "now something else"), testCatalog)
+	d4, ok := r.Decide(context.Background(), userTurn(t, "now something else"), testCatalog, CostQuality)
 	if !ok || d4.Source != SourceJev {
 		t.Fatalf("d4=%+v", d4)
 	}
@@ -269,15 +269,15 @@ func TestLeaseUserTurnReuse(t *testing.T) {
 func TestLeaseToolChainToolSetChange(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseToolChain}, nil)
 	// Decided on a tool step with {Read}.
-	d1, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog)
+	d1, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality)
 	if !ok || d1.Source != SourceJev {
 		t.Fatalf("d1=%+v", d1)
 	}
-	d2, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog)
+	d2, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality)
 	if !ok || d2.Source != SourceLease {
 		t.Fatalf("same tool set should reuse: %+v", d2)
 	}
-	d3, ok := r.Decide(context.Background(), toolStep(t, "Read", "Bash"), testCatalog)
+	d3, ok := r.Decide(context.Background(), toolStep(t, "Read", "Bash"), testCatalog, CostQuality)
 	if !ok || d3.Source != SourceJev {
 		t.Fatalf("tool set change should re-ask: %+v", d3)
 	}
@@ -285,7 +285,7 @@ func TestLeaseToolChainToolSetChange(t *testing.T) {
 		t.Fatalf("jev calls=%d", stub.calls.Load())
 	}
 	// Order of tool names must not matter.
-	d4, ok := r.Decide(context.Background(), toolStep(t, "Bash", "Read"), testCatalog)
+	d4, ok := r.Decide(context.Background(), toolStep(t, "Bash", "Read"), testCatalog, CostQuality)
 	if !ok || d4.Source != SourceLease {
 		t.Fatalf("d4=%+v", d4)
 	}
@@ -294,7 +294,7 @@ func TestLeaseToolChainToolSetChange(t *testing.T) {
 func TestLeaseOneCallNeverReuses(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}, nil)
 	for i := 0; i < 3; i++ {
-		if d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog); !ok || d.Source != SourceJev {
+		if d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality); !ok || d.Source != SourceJev {
 			t.Fatalf("i=%d d=%+v", i, d)
 		}
 	}
@@ -308,15 +308,15 @@ func TestLeaseExpiry(t *testing.T) {
 		func(c *config.JevConfig) { c.LeaseTTLSeconds = 60 })
 	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return now }
-	if _, ok := r.Decide(context.Background(), userTurn(t, "opening message"), testCatalog); !ok {
+	if _, ok := r.Decide(context.Background(), userTurn(t, "opening message"), testCatalog, CostQuality); !ok {
 		t.Fatal("d1")
 	}
 	now = now.Add(30 * time.Second)
-	if d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog); !ok || d.Source != SourceLease {
+	if d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality); !ok || d.Source != SourceLease {
 		t.Fatalf("within ttl: %+v", d)
 	}
 	now = now.Add(31 * time.Second) // 61s after the decision that started the lease
-	if d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog); !ok || d.Source != SourceJev {
+	if d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality); !ok || d.Source != SourceJev {
 		t.Fatalf("after ttl: %+v", d)
 	}
 	if stub.calls.Load() != 2 {
@@ -326,13 +326,13 @@ func TestLeaseExpiry(t *testing.T) {
 
 func TestLeaseInvalidWhenCandidateFiltered(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "anthropic/claude-sonnet-5", lease: LeaseUserTurn}, nil)
-	if _, ok := r.Decide(context.Background(), userTurn(t, "opening message"), testCatalog); !ok {
+	if _, ok := r.Decide(context.Background(), userTurn(t, "opening message"), testCatalog, CostQuality); !ok {
 		t.Fatal("d1")
 	}
 	// Breaker opened: caller drops anthropic. Lease points at a dropped candidate → re-ask.
 	stub.choice = "glm/glm-5.3-flash"
 	filtered := []Candidate{testCatalog[2]}
-	d, ok := r.Decide(context.Background(), toolStep(t, "Read"), filtered)
+	d, ok := r.Decide(context.Background(), toolStep(t, "Read"), filtered, CostQuality)
 	if !ok || d.Source != SourceJev || d.Provider != "glm" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -346,8 +346,8 @@ func TestDecisionsJSONLAppend(t *testing.T) {
 	path := filepath.Join(dir, "nested", "decisions.jsonl")
 	r, _ := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall},
 		func(c *config.JevConfig) { c.DecisionsPath = path })
-	_, _ = r.Decide(context.Background(), userTurn(t, "a"), testCatalog)
-	_, _ = r.Decide(context.Background(), userTurn(t, "b"), nil) // fail_open also logged
+	_, _ = r.Decide(context.Background(), userTurn(t, "a"), testCatalog, CostQuality)
+	_, _ = r.Decide(context.Background(), userTurn(t, "b"), nil, CostQuality) // fail_open also logged
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -378,7 +378,7 @@ func TestDecisionsJSONLAppend(t *testing.T) {
 func TestRecentRingCap(t *testing.T) {
 	r, _ := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}, nil)
 	for i := 0; i < recentCap+5; i++ {
-		_, _ = r.Decide(context.Background(), userTurn(t, "x"), nil)
+		_, _ = r.Decide(context.Background(), userTurn(t, "x"), nil, CostQuality)
 	}
 	if got := len(r.Recent(0)); got != recentCap {
 		t.Fatalf("recent=%d", got)
@@ -441,7 +441,7 @@ func TestDecisionsLogRotatesAtCap(t *testing.T) {
 	const n = 20
 	var last time.Time
 	for i := 0; i < n; i++ {
-		d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog)
+		d, ok := r.Decide(context.Background(), toolStep(t, "Read"), testCatalog, CostQuality)
 		if !ok {
 			t.Fatalf("decision %d not ok: %+v", i, d)
 		}
@@ -484,7 +484,7 @@ func TestDecisionsStayBoundedForHugeClientStrings(t *testing.T) {
 			}},
 		},
 	})
-	if _, ok := r.Decide(context.Background(), body, testCatalog); !ok {
+	if _, ok := r.Decide(context.Background(), body, testCatalog, CostQuality); !ok {
 		t.Fatal("expected a jev decision")
 	}
 
@@ -518,7 +518,7 @@ func TestFailOpenReasonStaysBounded(t *testing.T) {
 	noise := strings.Repeat("é日😀", 1<<15)
 
 	r, _ := newTestRouter(t, &jevStub{status: 500, errBody: noise}, nil)
-	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if ok || d.Source != SourceFailOpen {
 		t.Fatalf("decision=%+v ok=%v", d, ok)
 	}
@@ -532,7 +532,7 @@ func TestFailOpenReasonStaysBounded(t *testing.T) {
 	// A service answer that echoes a huge choice must not become a huge reason.
 	big := &jevStub{choice: strings.Repeat("é日😀", 1<<15), lease: LeaseOneCall}
 	r2, _ := newTestRouter(t, big, nil)
-	d2, ok := r2.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d2, ok := r2.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if ok || d2.Source != SourceFailOpen {
 		t.Fatalf("decision=%+v ok=%v", d2, ok)
 	}
@@ -549,13 +549,13 @@ func TestFailOpenReasonStaysBounded(t *testing.T) {
 func TestSwitchPolicySticky(t *testing.T) {
 	stub := &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}
 	r, _ := newTestRouter(t, stub, func(c *config.JevConfig) { c.MaxSwitchContext = 10 })
-	d1, ok := r.Decide(context.Background(), userTurn(t, "first"), testCatalog)
+	d1, ok := r.Decide(context.Background(), userTurn(t, "first"), testCatalog, CostQuality)
 	if !ok || d1.Source != SourceJev || d1.Provider != "glm" {
 		t.Fatalf("d1=%+v", d1)
 	}
 
 	stub.choice, stub.conf = "anthropic/claude-opus-5", 0.5
-	d2, ok := r.Decide(context.Background(), userTurn(t, "second"), testCatalog)
+	d2, ok := r.Decide(context.Background(), userTurn(t, "second"), testCatalog, CostQuality)
 	if !ok || d2.Source != SourceSticky || d2.Provider != "glm" || d2.Model != "glm-5.3-flash" {
 		t.Fatalf("d2=%+v", d2)
 	}
@@ -568,7 +568,7 @@ func TestSwitchPolicySticky(t *testing.T) {
 	}
 
 	stub.conf = 0.9
-	d3, _ := r.Decide(context.Background(), userTurn(t, "third"), testCatalog)
+	d3, _ := r.Decide(context.Background(), userTurn(t, "third"), testCatalog, CostQuality)
 	if d3.Source != SourceJev || d3.Provider != "anthropic" {
 		t.Fatalf("confident switch should pass: %+v", d3)
 	}
@@ -577,9 +577,9 @@ func TestSwitchPolicySticky(t *testing.T) {
 func TestSwitchPolicySmallContextSwitchesFreely(t *testing.T) {
 	stub := &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}
 	r, _ := newTestRouter(t, stub, nil) // default threshold ≫ test bodies
-	r.Decide(context.Background(), userTurn(t, "first"), testCatalog)
+	r.Decide(context.Background(), userTurn(t, "first"), testCatalog, CostQuality)
 	stub.choice, stub.conf = "anthropic/claude-opus-5", 0.5
-	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog)
+	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog, CostQuality)
 	if d.Source != SourceJev || d.Provider != "anthropic" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -588,11 +588,11 @@ func TestSwitchPolicySmallContextSwitchesFreely(t *testing.T) {
 func TestSwitchPolicyLowMargin(t *testing.T) {
 	stub := &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}
 	r, _ := newTestRouter(t, stub, nil)
-	r.Decide(context.Background(), userTurn(t, "first"), testCatalog)
+	r.Decide(context.Background(), userTurn(t, "first"), testCatalog, CostQuality)
 
 	stub.choice = "anthropic/claude-sonnet-5"
 	stub.probs = map[string]float64{"anthropic/claude-sonnet-5": 0.45, "glm/glm-5.3-flash": 0.40, "anthropic/claude-opus-5": 0.15}
-	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog)
+	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog, CostQuality)
 	if d.Source != SourceLowConfidence || d.Provider != "glm" || d.Pick != "anthropic/claude-sonnet-5" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -601,7 +601,7 @@ func TestSwitchPolicyLowMargin(t *testing.T) {
 	}
 
 	stub.probs = map[string]float64{"anthropic/claude-sonnet-5": 0.8, "glm/glm-5.3-flash": 0.1}
-	d, _ = r.Decide(context.Background(), userTurn(t, "third"), testCatalog)
+	d, _ = r.Decide(context.Background(), userTurn(t, "third"), testCatalog, CostQuality)
 	if d.Source != SourceJev || d.Model != "claude-sonnet-5" {
 		t.Fatalf("clear margin should pass: %+v", d)
 	}
@@ -610,10 +610,10 @@ func TestSwitchPolicyLowMargin(t *testing.T) {
 func TestSwitchPolicyDisabled(t *testing.T) {
 	stub := &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}
 	r, _ := newTestRouter(t, stub, func(c *config.JevConfig) { c.MinMargin, c.MaxSwitchContext = -1, -1 })
-	r.Decide(context.Background(), userTurn(t, "first"), testCatalog)
+	r.Decide(context.Background(), userTurn(t, "first"), testCatalog, CostQuality)
 	stub.choice, stub.conf = "anthropic/claude-opus-5", 0.1
 	stub.probs = map[string]float64{"anthropic/claude-opus-5": 0.5, "glm/glm-5.3-flash": 0.49}
-	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog)
+	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog, CostQuality)
 	if d.Source != SourceJev || d.Provider != "anthropic" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -624,9 +624,9 @@ func TestSwitchPolicyDisabled(t *testing.T) {
 func TestSwitchPolicyCurrentFilteredOut(t *testing.T) {
 	stub := &jevStub{choice: "anthropic/claude-opus-5", lease: LeaseOneCall}
 	r, _ := newTestRouter(t, stub, func(c *config.JevConfig) { c.MaxSwitchContext = 10 })
-	r.Decide(context.Background(), userTurn(t, "first"), testCatalog)
+	r.Decide(context.Background(), userTurn(t, "first"), testCatalog, CostQuality)
 	stub.choice, stub.conf = "glm/glm-5.3-flash", 0.1
-	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog[2:])
+	d, _ := r.Decide(context.Background(), userTurn(t, "second"), testCatalog[2:], CostQuality)
 	if d.Source != SourceJev || d.Provider != "glm" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -682,7 +682,7 @@ func readStep(t *testing.T, path, result string) []byte {
 
 func TestRestrictedDropsUntrustedProviders(t *testing.T) {
 	r, stub := restrictedRouter(t, &jevStub{choice: "anthropic/claude-sonnet-5", lease: LeaseOneCall})
-	d, ok := r.Decide(context.Background(), readStep(t, "/repo/.env", "API_KEY=x"), testCatalog)
+	d, ok := r.Decide(context.Background(), readStep(t, "/repo/.env", "API_KEY=x"), testCatalog, CostQuality)
 	if !ok || d.Policy != PolicyRestricted || d.Provider != "anthropic" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -725,7 +725,7 @@ func TestRestrictedJevCannotRouteAround(t *testing.T) {
 			}}},
 		},
 	})
-	d, ok := r.Decide(context.Background(), body, testCatalog)
+	d, ok := r.Decide(context.Background(), body, testCatalog, CostQuality)
 	if !ok || d.Source != SourceTier || d.Policy != PolicyRestricted {
 		t.Fatalf("d=%+v ok=%v", d, ok)
 	}
@@ -739,7 +739,7 @@ func TestRestrictedJevCannotRouteAround(t *testing.T) {
 
 func TestRestrictedNoTrustedCandidate(t *testing.T) {
 	r, stub := restrictedRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall})
-	_, ok := r.Decide(context.Background(), readStep(t, "infra/prod.tfvars", "x"), testCatalog[2:])
+	_, ok := r.Decide(context.Background(), readStep(t, "infra/prod.tfvars", "x"), testCatalog[2:], CostQuality)
 	if ok || stub.calls.Load() != 0 {
 		t.Fatalf("ok=%v calls=%d", ok, stub.calls.Load())
 	}
@@ -749,12 +749,12 @@ func TestRestrictedNoTrustedCandidate(t *testing.T) {
 // an untrusted provider.
 func TestRestrictedBreaksUntrustedLease(t *testing.T) {
 	r, stub := restrictedRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseUserTurn})
-	d1, _ := r.Decide(context.Background(), readStep(t, "src/main.go", "package main"), testCatalog)
+	d1, _ := r.Decide(context.Background(), readStep(t, "src/main.go", "package main"), testCatalog, CostQuality)
 	if d1.Provider != "glm" || d1.Policy != "" {
 		t.Fatalf("d1=%+v", d1)
 	}
 	stub.choice = "anthropic/claude-opus-5"
-	d2, ok := r.Decide(context.Background(), readStep(t, "src/.env.local", "SECRET=1"), testCatalog)
+	d2, ok := r.Decide(context.Background(), readStep(t, "src/.env.local", "SECRET=1"), testCatalog, CostQuality)
 	if !ok || d2.Source != SourceJev || d2.Provider != "anthropic" {
 		t.Fatalf("d2=%+v", d2)
 	}
@@ -795,20 +795,20 @@ func TestDecisionCostEstimate(t *testing.T) {
 	r, _ := newTestRouter(t, stub, nil)
 	near := func(got, want float64) bool { return got > want*0.999 && got < want*1.001 }
 
-	d1, _ := r.Decide(context.Background(), userTurn(t, "first"), testCatalog)
+	d1, _ := r.Decide(context.Background(), userTurn(t, "first"), testCatalog, CostQuality)
 	tok := float64(stub.last.Load().State.ContextTokensEst)
 	if !near(d1.EstInputUSD, tok*0.15/1e6) || !near(d1.BaselineInputUSD, tok*5/1e6) {
 		t.Fatalf("cold: est=%v base=%v tok=%v", d1.EstInputUSD, d1.BaselineInputUSD, tok)
 	}
 
-	d2, _ := r.Decide(context.Background(), userTurn(t, "again"), testCatalog)
+	d2, _ := r.Decide(context.Background(), userTurn(t, "again"), testCatalog, CostQuality)
 	tok = float64(stub.last.Load().State.ContextTokensEst)
 	if !near(d2.EstInputUSD, tok*0.03/1e6) || !near(d2.BaselineInputUSD, tok*0.5/1e6) {
 		t.Fatalf("warm stay: est=%v base=%v", d2.EstInputUSD, d2.BaselineInputUSD)
 	}
 
 	stub.choice = "anthropic/claude-opus-5"
-	d3, _ := r.Decide(context.Background(), userTurn(t, "switch"), testCatalog)
+	d3, _ := r.Decide(context.Background(), userTurn(t, "switch"), testCatalog, CostQuality)
 	tok = float64(stub.last.Load().State.ContextTokensEst)
 	if !near(d3.EstInputUSD, tok*5/1e6) || !near(d3.BaselineInputUSD, tok*0.5/1e6) {
 		t.Fatalf("switch pays full input: est=%v base=%v", d3.EstInputUSD, d3.BaselineInputUSD)
@@ -876,7 +876,7 @@ func navStep(t *testing.T, errors int, tools ...string) []byte {
 // carries the tier, and the decision records it.
 func TestClassifierNarrowsCriteriaAndRecordsTier(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "anthropic/claude-sonnet-5", lease: LeaseOneCall}, tierOn)
-	d, ok := r.Decide(context.Background(), userTurn(t, "hello there"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "hello there"), testCatalog, CostQuality)
 	if !ok || d.Source != SourceJev || d.Model != "claude-sonnet-5" {
 		t.Fatalf("d=%+v ok=%v", d, ok)
 	}
@@ -901,7 +901,7 @@ func TestClassifierNarrowsCriteriaAndRecordsTier(t *testing.T) {
 func TestTierWidensWhenBandFilteredOut(t *testing.T) {
 	// Breaker OPEN dropped the heavy opus-5; sonnet-5 and glm remain.
 	r, _ := newTestRouter(t, &jevStub{choice: "anthropic/claude-sonnet-5", lease: LeaseOneCall}, tierOn)
-	d, ok := r.Decide(context.Background(), thinkingTurn(t, 16000, "f", "why does this deadlock happen"), testCatalog[1:])
+	d, ok := r.Decide(context.Background(), thinkingTurn(t, 16000, "f", "why does this deadlock happen"), testCatalog[1:], CostQuality)
 	if !ok || d.Source != SourceJev || d.Model != "claude-sonnet-5" || d.Tier != TierHeavy {
 		t.Fatalf("d=%+v ok=%v", d, ok)
 	}
@@ -915,7 +915,7 @@ func TestTierWidensWhenBandFilteredOut(t *testing.T) {
 // first, so a heavy call lands on fable.
 func TestJevErrorFallsToTierTop(t *testing.T) {
 	r, _ := newTestRouter(t, &jevStub{status: 500}, tierOn)
-	d, ok := r.Decide(context.Background(), thinkingTurn(t, 16000, "f", "why does this deadlock happen"), config.DefaultCatalog())
+	d, ok := r.Decide(context.Background(), thinkingTurn(t, 16000, "f", "why does this deadlock happen"), config.DefaultCatalog(), CostQuality)
 	if !ok || d.Source != SourceTier {
 		t.Fatalf("d=%+v ok=%v", d, ok)
 	}
@@ -938,7 +938,7 @@ func TestTierDegenerateCatalogFailsOpen(t *testing.T) {
 		{Provider: "glm", Model: "glm-5.3-flash", Profile: "cheap"},
 	}
 	r, stub := newTestRouter(t, &jevStub{choice: "anthropic/claude-opus-5"}, tierOn)
-	d, ok := r.Decide(context.Background(), userTurn(t, "hello there"), untiered)
+	d, ok := r.Decide(context.Background(), userTurn(t, "hello there"), untiered, CostQuality)
 	if ok || d.Source != SourceFailOpen {
 		t.Fatalf("d=%+v ok=%v", d, ok)
 	}
@@ -953,7 +953,7 @@ func TestLeaseHoldsAcrossTierChange(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseToolChain}, tierOn)
 	// Empty task, two messages, a single Read: short (-2) plus navigation
 	// (-1) classifies light.
-	d1, ok := r.Decide(context.Background(), navStep(t, 0, "Read"), testCatalog)
+	d1, ok := r.Decide(context.Background(), navStep(t, 0, "Read"), testCatalog, CostQuality)
 	if !ok || d1.Source != SourceJev || d1.Provider != "glm" || d1.Tier != TierLight {
 		t.Fatalf("d1=%+v", d1)
 	}
@@ -974,7 +974,7 @@ func TestLeaseHoldsAcrossTierChange(t *testing.T) {
 			}},
 		},
 	})
-	d2, ok := r.Decide(context.Background(), esc, testCatalog)
+	d2, ok := r.Decide(context.Background(), esc, testCatalog, CostQuality)
 	if !ok || d2.Source != SourceLease || d2.Provider != "glm" || d2.Model != "glm-5.3-flash" {
 		t.Fatalf("lease must hold across the tier change: %+v", d2)
 	}
@@ -1000,14 +1000,14 @@ func TestStickyOutranksTierAndCurrentSurvivesBand(t *testing.T) {
 		"system":   "sys",
 		"messages": []any{map[string]any{"role": "user", "content": "bump the version"}},
 	})
-	d1, ok := r.Decide(context.Background(), light, testCatalog)
+	d1, ok := r.Decide(context.Background(), light, testCatalog, CostQuality)
 	if !ok || d1.Source != SourceJev || d1.Provider != "glm" || d1.Tier != TierLight {
 		t.Fatalf("d1=%+v", d1)
 	}
 	// Same fingerprint; the new turn is heavy (thinking + heavy keywords).
 	stub.choice, stub.conf = "anthropic/claude-opus-5", 0.5
 	heavy := thinkingTurn(t, 16000, "bump the version", "why does this deadlock happen")
-	d2, ok := r.Decide(context.Background(), heavy, testCatalog)
+	d2, ok := r.Decide(context.Background(), heavy, testCatalog, CostQuality)
 	if !ok || d2.Source != SourceSticky || d2.Provider != "glm" || d2.Model != "glm-5.3-flash" {
 		t.Fatalf("sticky must outrank the tier: %+v", d2)
 	}
@@ -1025,7 +1025,7 @@ func TestStickyOutranksTierAndCurrentSurvivesBand(t *testing.T) {
 // is offered, the dossier carries no tier, and a Jev error fails open.
 func TestClassifierDisabledKeepsLegacyBehavior(t *testing.T) {
 	r, stub := newTestRouter(t, &jevStub{choice: "glm/glm-5.3-flash", lease: LeaseOneCall}, nil)
-	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d, ok := r.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if !ok || d.Source != SourceJev || d.Tier != "" {
 		t.Fatalf("d=%+v", d)
 	}
@@ -1038,7 +1038,7 @@ func TestClassifierDisabledKeepsLegacyBehavior(t *testing.T) {
 	}
 
 	r2, _ := newTestRouter(t, &jevStub{status: 500}, nil)
-	d2, ok := r2.Decide(context.Background(), userTurn(t, "x"), testCatalog)
+	d2, ok := r2.Decide(context.Background(), userTurn(t, "x"), testCatalog, CostQuality)
 	if ok || d2.Source != SourceFailOpen || d2.Tier != "" {
 		t.Fatalf("d2=%+v ok=%v", d2, ok)
 	}

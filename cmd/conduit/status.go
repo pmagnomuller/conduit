@@ -50,7 +50,11 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			forced += "/" + st.ForcedModel
 		}
 	}
-	fmt.Fprintf(stdout, "mode: %s  routing: %s  forced: %s\n", st.Mode, st.Routing, forced)
+	mode := st.Mode
+	if mode == "jev" && st.CostPolicy != "" {
+		mode += " (" + st.CostPolicy + ")"
+	}
+	fmt.Fprintf(stdout, "mode: %s  routing: %s  forced: %s\n", mode, st.Routing, forced)
 	fmt.Fprintf(stdout, "breaker: %s\n", breakerLine(st))
 	ct := st.Counts
 	fmt.Fprintf(stdout, "counts: anthropic=%d glm=%d deepseek=%d failovers=%d transient=%d jev=%d fail_open=%d\n",

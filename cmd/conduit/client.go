@@ -139,15 +139,17 @@ func gatewayError(path string, status int, body []byte) string {
 
 // routeState is the reply to POST /_gateway/route.
 type routeState struct {
-	Status   string `json:"status"`
-	Mode     string `json:"mode"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
+	Status     string `json:"status"`
+	Mode       string `json:"mode"`
+	CostPolicy string `json:"cost_policy"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
 }
 
 // routeInfo is the subset of GET /_gateway/route this client reads.
 type routeInfo struct {
 	Mode           string              `json:"mode"`
+	CostPolicy     string              `json:"cost_policy"`
 	ForcedProvider string              `json:"forced_provider"`
 	ForcedModel    string              `json:"forced_model"`
 	Available      map[string][]string `json:"available"`
@@ -165,6 +167,7 @@ type statusInfo struct {
 	ForcedProvider string `json:"forced_provider"`
 	ForcedModel    string `json:"forced_model"`
 	JevEnabled     bool   `json:"jev_enabled"`
+	CostPolicy     string `json:"cost_policy"`
 	Breaker        struct {
 		Entries map[string]struct {
 			State  string    `json:"state"`
