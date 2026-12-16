@@ -75,6 +75,9 @@ type Dossier struct {
 	recent []json.RawMessage
 	// toolSet is the sorted unique tool names of this step; lease matching.
 	toolSet []string
+	// cost is the jev sub-mode for this call, stamped on every decision; not
+	// sent to Jev as state (it reaches Jev through the instructions).
+	cost CostPolicy
 }
 
 // ToolBatch summarises the tool_result blocks of a tool_step.

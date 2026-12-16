@@ -28,6 +28,7 @@ type decision struct {
 	Policy         string    `json:"policy,omitempty"`
 	Tier           string    `json:"tier,omitempty"`
 	TierEvidence   int       `json:"tier_evidence,omitempty"`
+	CostPolicy     string    `json:"cost_policy,omitempty"`
 	EstInputUSD    float64   `json:"est_input_usd,omitempty"`
 	BaseInputUSD   float64   `json:"baseline_input_usd,omitempty"`
 	LatencyMS      int64     `json:"latency_ms"`
@@ -148,6 +149,9 @@ func formatDecision(d decision) string {
 		if d.TierEvidence > 0 {
 			line += fmt.Sprintf("(%d)", d.TierEvidence)
 		}
+	}
+	if d.CostPolicy != "" {
+		line += " cost=" + d.CostPolicy
 	}
 	if d.Confidence > 0 {
 		line += fmt.Sprintf(" conf=%.2f", d.Confidence)

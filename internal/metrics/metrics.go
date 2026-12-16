@@ -97,5 +97,6 @@ type StatusResponse struct {
 	FailoverProvider string `json:"failover_provider,omitempty"`
 	// Routing mode (auto|pinned|jev) and whether the Jev router is usable.
 	Mode       string `json:"mode"`
+	CostPolicy string `json:"cost_policy"` // jev sub-mode, reported in every mode
 	JevEnabled bool   `json:"jev_enabled"`
 }

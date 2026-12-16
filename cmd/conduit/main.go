@@ -21,7 +21,8 @@ const usageText = `conduitctl — control the local conduit gateway
 usage:
   conduitctl route                     show mode, pin and the last request
   conduitctl route auto                back to automatic routing
-  conduitctl route jev                 let Jev pick provider+model per call
+  conduitctl route jev [policy]        let Jev pick provider+model per call;
+                                       policy: quality (default) | balanced | budget
   conduitctl route pin <provider> [model]
   conduitctl status [-json]            human summary, or the raw payload
   conduitctl decisions [-n N]          tail the Jev decision log (default 20)

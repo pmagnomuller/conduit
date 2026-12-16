@@ -42,6 +42,9 @@ type Snapshot struct {
 	ForcedModel    string `json:"forced_model,omitempty"`
 	// Routing mode (auto|pinned|jev). "" on load ⇒ auto.
 	Mode string `json:"mode,omitempty"`
+	// Jev sub-mode (quality|balanced|budget). "" on load ⇒ quality. Kept
+	// across mode changes so returning to jev restores the last choice.
+	CostPolicy string `json:"cost_policy,omitempty"`
 }
 
 // Key identifies breaker state for an (upstream, model) pair.
@@ -61,6 +64,7 @@ type Breaker struct {
 	forcedProvider string
 	forcedModel    string
 	mode           route.Mode
+	costPolicy     route.CostPolicy
 	path           string
 	fallback       time.Duration
 	probeOn        bool
@@ -78,6 +82,7 @@ func New(path string, fallbackOpen time.Duration, probeOnExpiry bool, log Logger
 	b := &Breaker{
 		entries:          make(map[string]Entry),
 		mode:             route.ModeAuto,
+		costPolicy:       route.CostQuality,
 		path:             path,
 		fallback:         fallbackOpen,
 		probeOn:          probeOnExpiry,
@@ -119,6 +124,9 @@ func (b *Breaker) load() error {
 		m = route.ModePinned
 	}
 	b.mode = m
+	if p, ok := route.ParseCostPolicy(snap.CostPolicy); ok {
+		b.costPolicy = p
+	}
 	return nil
 }
 
@@ -129,7 +137,7 @@ func (b *Breaker) persistLocked() error {
 	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
 		return err
 	}
-	snap := Snapshot{Entries: b.entries, LastQuota: b.lastQuota, ForcedProvider: b.forcedProvider, ForcedModel: b.forcedModel, Mode: string(b.mode)}
+	snap := Snapshot{Entries: b.entries, LastQuota: b.lastQuota, ForcedProvider: b.forcedProvider, ForcedModel: b.forcedModel, Mode: string(b.mode), CostPolicy: string(b.costPolicy)}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
@@ -308,7 +316,7 @@ func (b *Breaker) Snapshot(now time.Time) Snapshot {
 		tmp := *b.lastQuota
 		lq = &tmp
 	}
-	return Snapshot{Entries: cp, LastQuota: lq, ForcedProvider: b.forcedProvider, ForcedModel: b.forcedModel, Mode: string(b.mode)}
+	return Snapshot{Entries: cp, LastQuota: lq, ForcedProvider: b.forcedProvider, ForcedModel: b.forcedModel, Mode: string(b.mode), CostPolicy: string(b.costPolicy)}
 }
 
 func (b *Breaker) Entry(upstream, model string) (Entry, bool) {
@@ -358,6 +366,23 @@ func (b *Breaker) SetMode(m route.Mode) {
 }
 
 func (b *Breaker) ClearForce() { b.SetForce("", "") }
+
+// CostPolicy returns the jev sub-mode. It is kept, and reported, in every
+// mode; only jev mode acts on it.
+func (b *Breaker) CostPolicy() route.CostPolicy {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.costPolicy
+}
+
+// SetCostPolicy sets the jev sub-mode and persists it. The caller validates.
+func (b *Breaker) SetCostPolicy(p route.CostPolicy) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.costPolicy = p
+	_ = b.persistLocked()
+	b.log("ROUTE COST POLICY %s", p)
+}
 
 // SetFailoverProvider names the tier the gateway routes to while a model is
 // OPEN. It only affects the Open log line and RoutingProvider; the proxy makes

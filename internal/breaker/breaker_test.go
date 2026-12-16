@@ -306,3 +306,33 @@ func TestExpiredOpenNotReported(t *testing.T) {
 		t.Fatalf("routing during probe=%s", got)
 	}
 }
+
+// The jev cost policy defaults to quality, survives mode changes and
+// persists across restarts; a state file without it loads as quality.
+func TestCostPolicyPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	br := breaker.New(path, time.Minute, true, nil)
+	if br.CostPolicy() != route.CostQuality {
+		t.Fatalf("default policy=%s", br.CostPolicy())
+	}
+	br.SetCostPolicy(route.CostBalanced)
+	br.SetMode(route.ModeJev)
+	br.SetMode(route.ModeAuto)
+	if br.CostPolicy() != route.CostBalanced {
+		t.Fatalf("mode change lost policy: %s", br.CostPolicy())
+	}
+	if snap := br.Snapshot(time.Now()); snap.CostPolicy != "balanced" {
+		t.Fatalf("snapshot policy=%q", snap.CostPolicy)
+	}
+	if br2 := breaker.New(path, time.Minute, true, nil); br2.CostPolicy() != route.CostBalanced {
+		t.Fatalf("reloaded policy=%s", br2.CostPolicy())
+	}
+
+	legacy := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(legacy, []byte(`{"entries":{},"mode":"jev"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if br3 := breaker.New(legacy, time.Minute, true, nil); br3.CostPolicy() != route.CostQuality {
+		t.Fatalf("legacy state policy=%s", br3.CostPolicy())
+	}
+}

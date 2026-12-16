@@ -43,7 +43,7 @@ const maxProxyBodyBytes = 32 << 20 // 32 MiB
 type Decider interface {
 	Enabled() bool
 	Catalog() []route.Candidate
-	Decide(ctx context.Context, body []byte, candidates []route.Candidate) (route.Decision, bool)
+	Decide(ctx context.Context, body []byte, candidates []route.Candidate, cost route.CostPolicy) (route.Decision, bool)
 	Recent(n int) []route.Decision
 }
 
@@ -147,6 +147,7 @@ func (g *Gateway) handleRoute(w http.ResponseWriter, r *http.Request) {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(map[string]any{
 			"mode":            string(g.breaker.Mode()),
+			"cost_policy":     string(g.breaker.CostPolicy()),
 			"forced_provider": g.breaker.ForcedProvider(),
 			"forced_model":    g.breaker.ForcedModel(),
 			"available":       g.availableModels(),
@@ -162,6 +163,9 @@ func (g *Gateway) handleRoute(w http.ResponseWriter, r *http.Request) {
 			Provider string `json:"provider"`
 			Model    string `json:"model"`
 			Mode     string `json:"mode"`
+			// CostPolicy is the jev sub-mode; valid with mode jev or alone
+			// (a policy change that keeps the current mode).
+			CostPolicy string `json:"cost_policy"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&req); err != nil {
 			http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
@@ -176,7 +180,23 @@ func (g *Gateway) handleRoute(w http.ResponseWriter, r *http.Request) {
 			}
 			mode = m
 		}
+		var cost route.CostPolicy
+		if req.CostPolicy != "" {
+			p, ok := route.ParseCostPolicy(req.CostPolicy)
+			if !ok {
+				http.Error(w, `{"error":"cost_policy must be quality|balanced|budget"}`, http.StatusBadRequest)
+				return
+			}
+			if req.Clear || req.Provider != "" || (mode != "" && mode != route.ModeJev) {
+				http.Error(w, `{"error":"cost_policy applies to jev mode only"}`, http.StatusBadRequest)
+				return
+			}
+			cost = p
+		}
 		switch {
+		case cost != "" && mode == "":
+			// Policy only: retune jev without touching the mode.
+			g.breaker.SetCostPolicy(cost)
 		case req.Clear:
 			g.breaker.ClearForce()
 		case req.Provider != "":
@@ -202,6 +222,9 @@ func (g *Gateway) handleRoute(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, `{"error":"jev disabled (no TYPESAFE_API_KEY)"}`, http.StatusBadRequest)
 				return
 			}
+			if cost != "" {
+				g.breaker.SetCostPolicy(cost)
+			}
 			g.breaker.SetMode(route.ModeJev)
 		case mode == route.ModePinned:
 			if g.breaker.ForcedProvider() == "" {
@@ -214,10 +237,11 @@ func (g *Gateway) handleRoute(w http.ResponseWriter, r *http.Request) {
 			g.breaker.ClearForce()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{
-			"status":   "ok",
-			"mode":     string(g.breaker.Mode()),
-			"provider": g.breaker.ForcedProvider(),
-			"model":    g.breaker.ForcedModel(),
+			"status":      "ok",
+			"mode":        string(g.breaker.Mode()),
+			"cost_policy": string(g.breaker.CostPolicy()),
+			"provider":    g.breaker.ForcedProvider(),
+			"model":       g.breaker.ForcedModel(),
 		})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -346,6 +370,7 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ForcedProvider:   g.breaker.ForcedProvider(),
 		ForcedModel:      g.breaker.ForcedModel(),
 		Mode:             string(g.breaker.Mode()),
+		CostPolicy:       string(g.breaker.CostPolicy()),
 		JevEnabled:       g.jevEnabled(),
 		FailoverProvider: g.failoverProvider(),
 		LastRequest:      g.lastRequestSnapshot(),
@@ -431,7 +456,7 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		// Candidate filtering is read-only: it must not transition, persist or
 		// log breaker state for models this call may never reach.
 		cands := g.jevCandidates(model, g.breaker.State(anthropicUpstream, model, time.Now()))
-		d, ok := g.router.Decide(r.Context(), body, cands)
+		d, ok := g.router.Decide(r.Context(), body, cands, g.breaker.CostPolicy())
 		g.metrics.IncJevDecision()
 		if ok {
 			r = r.WithContext(context.WithValue(r.Context(), decisionKey{}, d.Source))

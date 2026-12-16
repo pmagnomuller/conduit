@@ -39,6 +39,9 @@ type Decision struct {
 	// decision while the classifier is enabled; empty otherwise.
 	Tier         string `json:"tier,omitempty"`
 	TierEvidence int    `json:"tier_evidence,omitempty"`
+	// CostPolicy is the jev sub-mode in force for this call
+	// (quality|balanced|budget). A lease is reused only under the same one.
+	CostPolicy CostPolicy `json:"cost_policy,omitempty"`
 	// EstInputUSD prices this call's input on the chosen model (cache-read
 	// rate when it stays on a warm model); BaselineInputUSD the same call on
 	// the requested model, as auto would have sent it. Input only: output
@@ -182,12 +185,18 @@ func (r *Router) Catalog() []Candidate {
 // Decide picks among candidates (already filtered by the caller for breaker
 // state and available keys). It never panics and never blocks past the
 // configured timeout. ok=false means the caller must fall back to auto.
-func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate) (d Decision, ok bool) {
+// cost is the jev sub-mode; an unknown value is treated as quality.
+func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate, cost CostPolicy) (d Decision, ok bool) {
 	if !r.enabled {
 		return Decision{}, false
 	}
+	if c, valid := ParseCostPolicy(string(cost)); valid {
+		cost = c
+	} else {
+		cost = CostQuality
+	}
 	start := r.now()
-	var dossier Dossier
+	dossier := Dossier{cost: cost}
 	defer func() {
 		if rec := recover(); rec != nil {
 			d = r.failOpen(start, dossier, fmt.Sprintf("panic: %v", rec))
@@ -196,6 +205,7 @@ func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate
 	}()
 
 	dossier = Extract(body)
+	dossier.cost = cost
 	if r.restricted != nil && r.restricted.matches(dossier.recent) {
 		dossier.Sensitive = true
 		candidates = r.restricted.filter(candidates)
@@ -216,6 +226,10 @@ func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate
 	if r.cfg.Classifier {
 		var reasons []string
 		tier, evidence, reasons = classify(dossier)
+		if shifted := shiftTier(tier, cost, dossier.ThinkingBudget); shifted != tier {
+			reasons = append(reasons, "cost policy "+string(cost)+": "+tier+" -> "+shifted)
+			tier = shifted
+		}
 		dossier.ComplexityTier = tier
 		dossier.ComplexityEvidence = evidence
 		r.log.Debug("jev complexity tier", "tier", tier, "evidence", evidence, "reasons", strings.Join(reasons, "; "))
@@ -236,6 +250,7 @@ func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate
 		ld.Pick, ld.Margin = "", 0
 		ld.Policy = policyOf(dossier)
 		ld.Tier, ld.TierEvidence = tier, evidence
+		ld.CostPolicy = cost
 		r.priceDecision(&ld, dossier)
 		ld.LatencyMS = r.now().Sub(start).Milliseconds()
 		r.remember(dossier, ld, start)
@@ -259,13 +274,19 @@ func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate
 		}
 	}
 
+	// Price-aware policies let Jev see each candidate's list price. The keys
+	// are unchanged, so answer validation and the tier failover still hold.
+	if cost.showsPrice() {
+		offered = withPrices(offered, r.prices)
+	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
-	res, err := r.client.ask(ctx, dossier, offered)
+	res, err := r.client.ask(ctx, dossier, offered, cost)
 	if err != nil {
 		if tier == "" {
 			return r.failOpen(start, dossier, err.Error()), false
@@ -291,6 +312,7 @@ func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate
 			Policy:         policyOf(dossier),
 			Tier:           tier,
 			TierEvidence:   evidence,
+			CostPolicy:     cost,
 			LatencyMS:      r.now().Sub(start).Milliseconds(),
 		}
 		r.priceDecision(&d, dossier)
@@ -314,6 +336,7 @@ func (r *Router) Decide(ctx context.Context, body []byte, candidates []Candidate
 		Policy:         policyOf(dossier),
 		Tier:           tier,
 		TierEvidence:   evidence,
+		CostPolicy:     cost,
 		LatencyMS:      r.now().Sub(start).Milliseconds(),
 	}
 	if source != SourceJev {
@@ -452,6 +475,7 @@ func (r *Router) failOpen(start time.Time, d Dossier, reason string) Decision {
 		Policy:         policyOf(d),
 		Tier:           d.ComplexityTier,
 		TierEvidence:   d.ComplexityEvidence,
+		CostPolicy:     d.cost,
 		LatencyMS:      r.now().Sub(start).Milliseconds(),
 	}
 	r.record(dec)
@@ -463,7 +487,8 @@ func (r *Router) failOpen(start time.Time, d Dossier, reason string) Decision {
 //   - tool_chain: step==tool_step and identical tool set
 //   - user_turn: step==tool_step (any tools); a new user turn ends it
 //
-// Expired leases and leases whose candidate was filtered out are dropped.
+// Expired leases, leases whose candidate was filtered out and leases granted
+// under a different cost policy are dropped.
 func (r *Router) reuseLease(d Dossier, cands []Candidate, now time.Time) (Decision, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -476,7 +501,7 @@ func (r *Router) reuseLease(d Dossier, cands []Candidate, now time.Time) (Decisi
 		return Decision{}, false
 	}
 	key := l.decision.Provider + "/" + l.decision.Model
-	if !slices.ContainsFunc(cands, func(c Candidate) bool { return c.Key() == key }) {
+	if l.decision.CostPolicy != d.cost || !slices.ContainsFunc(cands, func(c Candidate) bool { return c.Key() == key }) {
 		delete(r.leases, d.fingerprint)
 		return Decision{}, false
 	}

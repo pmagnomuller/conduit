@@ -127,6 +127,7 @@ same endpoints, no `jq` and no config file needed:
 conduitctl route                            # mode, pin, who served the last request
 conduitctl route auto                       # back to automatic
 conduitctl route jev                        # let Jev pick per call
+conduitctl route jev balanced               # ...weighing list price (quality|balanced|budget)
 conduitctl route pin glm glm-5.3            # → pinned
 conduitctl status                           # mode, routing, breaker countdowns, counters
 conduitctl status -json                     # the raw /_gateway/status payload
@@ -160,7 +161,7 @@ Switch in the UI (mode selector) or from Claude Code:
 curl -s localhost:8787/_gateway/route | jq '.mode, .jev.recent[:3]'
 ```
 
-Or with the CLI: `conduitctl route jev|auto`, `conduitctl route pin glm glm-5.3`.
+Or with the CLI: `conduitctl route jev [quality|balanced|budget]|auto`, `conduitctl route pin glm glm-5.3`.
 
 `POST /_gateway/route` accepts `Content-Type: application/json` or
 `application/x-www-form-urlencoded` (what plain `curl -d` sends) and refuses a
@@ -189,6 +190,25 @@ a request.
 `anthropic/*` catalog entries are removed from the candidates Jev sees, so it
 can only choose GLM/DeepSeek. DeepSeek entries are removed when
 `DEEPSEEK_API_KEY` is unset.
+
+**Cost policy.** Jev mode has one sub-setting: how much price weighs against
+capability. Set it with `conduitctl route jev <policy>`, the Quality /
+Balanced / Budget buttons in the control page, or
+`{"mode":"jev","cost_policy":"balanced"}` (`{"cost_policy":"..."}` alone
+changes the policy and keeps the mode). It persists in `state.json`.
+
+| policy | what Jev is told | band (classifier on) |
+|---|---|---|
+| `quality` (default) | strongest model that will do the work well; prices hidden | as classified |
+| `balanced` | each candidate's list price; cheapest model that still does the work well | as classified |
+| `budget` | each candidate's list price; cheapest model that can plausibly do the step | one lower: heavy → standard → light (a thinking budget never goes below standard) |
+
+The policy never widens the candidate set: the breaker, `plan_first` and
+sensitive-turn filtering still decide which models are offered. With
+`plan_first` on, a band often holds one Claude model, so `balanced` mostly
+matters on heavy calls (fable vs opus) and `budget` through its band shift.
+A lease granted under one policy is not reused under another. Each decision
+logs its `cost_policy` (`cost=` in `conduitctl decisions`).
 
 **Leases.** Jev also answers how long its pick should stick (`one_call`,
 `tool_chain`, `user_turn`); follow-up tool steps in the same conversation
