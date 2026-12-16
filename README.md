@@ -24,6 +24,9 @@ the key the tier is inert.
 
 **Writeup:** [Conduit: keep coding when the Claude plan runs out](https://pedro-muller.com/ai/conduit/) on my blog.
 
+**Docs:** [full documentation](docs/README.md) (tutorial, how-tos, reference,
+explanations, troubleshooting) and the [roadmap](docs/ROADMAP.md).
+
 ## Control UI
 
 Open `http://127.0.0.1:8787/_gateway/ui` to see live routing and pin a
@@ -486,6 +489,9 @@ breaker. Details: [`FINDINGS.md`](./FINDINGS.md).
 
 ## Environment
 
+Common variables below. The complete list is in
+[docs/reference/environment.md](docs/reference/environment.md).
+
 | Variable | Required | Purpose |
 |---|---|---|
 | `ZAI_API_KEY` | **yes** (gateway) | Z.ai API key used when routing to GLM. Stored in `~/.config/conduit/.env` |
@@ -550,7 +556,7 @@ make test
 
 ## Non-goals
 
-No cost dashboards, no mid-stream provider splicing, no response caching, no
+No billing-grade cost accounting (the Spend tab shows estimates), no mid-stream provider splicing, no response caching, no
 non-loopback bind, no gateway auth beyond localhost, no LLM-based routing
 without explicit opt-in (`jev` mode is off by default and needs a key you
 provide).
