@@ -76,8 +76,10 @@ Anthropic, so they are routed straight to `CONDUIT_LOCAL_PROVIDER`.
 - **CLOSED** (no entry) — Anthropic.
 - **OPEN** — the plan is exhausted for this model until `until`; go to the
   failover tier (`failover_provider`, `glm` by default, `deepseek` opt-in).
-- **PROBE** — the open window expired; send *this one* request to Anthropic to
-  find out. Success closes the entry, a fresh quota error re-opens it.
+- **PROBE** — the open window expired; requests for this model go to
+  Anthropic to find out. Success closes the entry, a fresh quota error
+  re-opens it. Auth, client or transient errors leave it in PROBE, so the next
+  request probes again.
 
 `Decide` is the request-path accessor and may transition OPEN→PROBE (and
 persist). Candidate filtering in jev mode uses the read-only `breaker.State`
@@ -88,7 +90,9 @@ so that looking at a model's state never changes it.
 Only real model calls qualify: `mode == jev`, the router has a key, the body
 carries a `model`, the method is POST, and the requested model is not due a
 probe. A due probe bypasses Jev so the half-open entry can resolve — the same
-thing auto mode would do.
+thing auto mode would do. With `[jev] plan_first = true` (default), a requested
+model whose breaker is OPEN also bypasses Jev: the call goes straight to
+`serveFailover`, with no decision record and no `X-Conduit-Decision` header.
 
 Candidates are the configured catalog minus `anthropic/*` entries whose
 breaker is OPEN and minus `deepseek/*` when no key is set. The router then
@@ -113,7 +117,8 @@ the `unified-status` header on successful responses (see FINDINGS.md).
 
 **`serveGLM`** maps the Claude model id through `[glm.model_map]` /
 `default_model` (or takes the pinned / Jev override), strips
-`Anthropic-Beta`, injects `ZAI_API_KEY`. Unreachable, 401/403/408/429 or 5xx
+`Anthropic-Beta` (as every provider-key path does, DeepSeek included), injects
+`ZAI_API_KEY`. Unreachable, 401/403/408/429 or 5xx
 hand the request to DeepSeek if that tier is configured; otherwise the GLM
 error is surfaced.
 
@@ -125,7 +130,9 @@ tool, the `tools` key is omitted). This is the one place the tool list is not
 forwarded verbatim, and it applies in every mode. It also disables thinking and
 drops `thinking`/`redacted_thinking` blocks when a tool-bearing request has an
 assistant turn without echoed thinking, which DeepSeek's thinking mode would
-otherwise reject with 400.
+otherwise reject with 400. Before forwarding it also inlines
+`tool_definition` blocks into the `tools` list (`inlineToolDefinitions`),
+which DeepSeek's validator does not accept in message content.
 
 **`writeUpstream`** streams the response to the client with `X-Conduit-Provider`
 set. On the *first* reply after a failover it injects a chat notice
@@ -207,9 +214,11 @@ The system prompt and tool schemas are never included.
 ### 4.2 The questions
 
 - **`model`** — a `choice` over the catalog keys (`provider/model`), each with
-  its profile text as the criterion. The instructions are capability-first:
-  use the strongest model that will do the work, step down only for genuinely
-  mechanical steps, never on price alone. The ladder is spelled out per
+  its profile text as the criterion. Under the `quality` cost policy (the
+  default) the instructions are capability-first: use the strongest model
+  that will do the work, step down only for genuinely mechanical steps, never
+  on price alone. `balanced` and `budget` append list prices and ask for the
+  cheapest adequate model instead (§4.10). The ladder is spelled out per
   provider because the criteria map is unordered.
 - **`lease`** — `one_call` · `tool_chain` · `user_turn`: how long the pick may
   be reused without asking again.
@@ -227,7 +236,8 @@ fingerprint the router keeps the last decision and its lease:
 | `user_turn` | every tool step, until the user speaks again |
 
 Leases expire after `lease_ttl_seconds` (600), are dropped if the leased
-candidate is no longer in the filtered list, and the map is capped at 1000
+candidate is no longer in the filtered list or was granted under a different
+cost policy, and the map is capped at 1000
 entries. A reused decision is recorded with `source: lease`.
 
 ### 4.4 Switch policy
@@ -268,20 +278,22 @@ unchanged.
 
 ### 4.6 Cost estimate
 
-For every jev, lease, sticky and low_confidence decision the router prices the
+For every jev, lease, sticky, low_confidence and tier decision the router prices the
 call's input (`context_tokens_est`) twice, from a price table built from the
 default catalog overlaid with configured prices: `est_input_usd` on the chosen
 key (cache-read rate iff it equals `current` and `cache_warm`) and
 `baseline_input_usd` on `anthropic/<requested_model>` (cache-read rate iff the
 thread was served within the cache window on any model — auto would not have
 moved it). Cache-write premiums and output are ignored; fail-open decisions
-are not priced. Prices never reach Jev.
+are not priced. The estimate itself never reaches Jev; list prices do only
+under the `balanced` and `budget` cost policies (§4.10).
 
 ### 4.7 Fail-open
 
 `Decide` never blocks past the timeout, never panics (a `recover` converts a
 panic into a fail-open), and never surfaces an error to the client. Any
-failure yields `ok=false`; the proxy then serves the request exactly as
+failure yields `ok=false` (with the classifier on, a Jev error instead routes
+to the band's top model, §4.9); the proxy then serves the request exactly as
 `auto` would. The reason (redacted) is recorded.
 
 ### 4.8 Records
@@ -289,7 +301,7 @@ failure yields `ok=false`; the proxy then serves the request exactly as
 Every decision — including fail-open — goes to an in-memory ring (200, shown as
 `jev.recent` in the UI) and is appended to `decisions.jsonl` (mode 0600,
 rotated at 4 MiB to `decisions.jsonl.1`). Fields are the already-clipped
-dossier values plus provider, model, lease, source, confidence, margin, pick, policy, tier, tier_evidence, est/baseline input cost, latency.
+dossier values plus provider, model, lease, source, confidence, margin, pick, policy, tier, tier_evidence, cost_policy, est/baseline input cost, latency.
 
 ### 4.9 Complexity tiers (the local classifier)
 
@@ -310,6 +322,30 @@ restricted turn that Jev answers with an untrusted provider now lands on the
 trusted band's top model instead of `auto`. Every decision records
 `tier` / `tier_evidence`; `classifier = false` restores the pre-classifier
 behaviour exactly.
+
+### 4.10 Cost policy
+
+`cost.go`. Jev mode has one sub-setting, the cost policy (`quality`,
+`balanced` or `budget`), kept by the breaker in `state.json` across mode
+changes and set with `conduitctl route jev <policy>`, the control page, or
+`POST /_gateway/route` (`{"mode":"jev","cost_policy":"..."}`, or
+`{"cost_policy":"..."}` alone to keep the mode). The proxy passes it to
+`Router.Decide`; an unknown value is treated as `quality`.
+
+- `quality` (default): the capability-first instructions; prices are hidden.
+- `balanced`: each offered candidate's profile ends with its list price
+  (`withPrices`, from the same price table as §4.6) and Jev is asked for the
+  cheapest model that will still do the work well.
+- `budget`: prices shown, Jev is asked for the cheapest model that can
+  plausibly do the step, and with the classifier on the tier is shifted one
+  band lower before banding (`shiftTier`: heavy to standard, standard to
+  light unless a thinking budget is set).
+
+The policy never widens the candidate set: the breaker, `plan_first`, the
+DeepSeek key and the sensitive-turn restriction still decide what is offered.
+A lease granted under one policy is not reused under another, and every
+decision records `cost_policy`. Details and worked examples:
+[docs/explanation/jev-routing.md](docs/explanation/jev-routing.md#cost-policies).
 
 ---
 

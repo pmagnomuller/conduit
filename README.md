@@ -58,15 +58,17 @@ is a capacity blip and surfaces as-is. The opt-in
 (`quota-axi`, see Spend tab) to show <= 3% remaining; with quota-axi missing or
 room left it never fails over.
 
-**One failover model.** Every failover request goes to
-`[deepseek] failover_model` (default `deepseek-v4-flash`) whatever Claude model
-was requested - no Pro, no GLM. Change it with `failover_model = "..."` in
+**One DeepSeek failover model.** Every failover request that reaches the
+DeepSeek tier goes to `[deepseek] failover_model` (default `deepseek-v4-flash`)
+whatever Claude model was requested - no Pro. With the default
+`failover_provider = "glm"`, failover goes to GLM first through
+`[glm.model_map]`, and DeepSeek only serves when GLM fails. Change it with `failover_model = "..."` in
 `config.toml` or `CONDUIT_FAILOVER_MODEL=...`, then restart
 (`./start.sh`). Jev picks and pins use their own model.
 
 **Jev plan-first.** `[jev] plan_first = true` (default): while Claude has
 capacity jev offers Claude models only. When Claude is really out (breaker
-OPEN) jev is bypassed and the failover model serves. `plan_first = false`
+OPEN) jev is bypassed and the failover tier serves, as in `auto`. `plan_first = false`
 restores the all-provider catalog.
 
 Set the order in `config.toml` or with `CLAUDE_GLM_GATEWAY_FAILOVER_PROVIDER=deepseek`,
@@ -149,7 +151,7 @@ falls back to `curl` + `jq` when it is not.
 |---|---|
 | `auto` (default) | Anthropic; breaker OPEN → the failover tier (`[breaker] failover_provider`, default `glm`, falls to DeepSeek if GLM fails; `deepseek` goes straight to DeepSeek). |
 | `pinned` | Every request to the provider/model you pinned. The pin is `{"provider":"…","model":"…"}` to `POST /_gateway/route` (persisted in `state.json` and shown as `forced_provider`/`forced_model` in `GET /_gateway/route`). Breaker ignored; failover suppressed. |
-| `jev` | Per call, ask **Jev** (TypeSafe System One) to pick the best-suited provider+model from the catalog — capability-first. With `plan_first` (default) only Claude models are offered until Claude is really out, then the failover model serves; `plan_first = false` offers all three providers. Off unless `TYPESAFE_API_KEY` is set. |
+| `jev` | Per call, ask **Jev** (TypeSafe System One) to pick the best-suited provider+model from the catalog — capability-first. With `plan_first` (default) only Claude models are offered until Claude is really out, then the failover tier serves; `plan_first = false` offers all three providers. Off unless `TYPESAFE_API_KEY` is set. |
 
 Switch in the UI (mode selector) or from Claude Code:
 
@@ -248,7 +250,7 @@ routing pays for parsing your body twice, so the cap applies in every mode.
 
 Every decision (including fail-open) is appended to
 `~/.local/state/conduit/decisions.jsonl` and exposed as `jev.recent` on
-`GET /_gateway/route`; proxied responses carry `X-Conduit-Decision: jev|lease|sticky|low_confidence|fail_open`.
+`GET /_gateway/route`; proxied responses carry `X-Conduit-Decision: jev|lease|sticky|low_confidence|tier|fail_open`.
 
 The log rotates at 4 MiB (one previous file, `decisions.jsonl.1`) and only ever
 records clipped fields: the prompt excerpt, tool names and the requested model
@@ -261,9 +263,10 @@ one-off giant `model` string cannot blow up the UI's 2 s poll.
 
 **Honesty caveat.** Jev decides from short capability *priors* in the catalog
 (`[[jev.catalog]]` profiles), not from measured output quality — it has never
-seen the models' answers. The built-in policy is capability-first: it picks the
-strongest model that will do the work, and steps down only for genuinely
-mechanical steps. Each non-leased call adds roughly one
+seen the models' answers. The default `quality` policy is capability-first: it
+picks the strongest model that will do the work, and steps down only for
+genuinely mechanical steps (`balanced` and `budget` weigh list price, see
+**Cost policy** above). Each non-leased call adds roughly one
 round-trip of latency (~200–800 ms typical, 4 s cap, then fail-open). If that
 trade is wrong for you, stay in `auto`.
 
@@ -273,10 +276,11 @@ The idea and the System One question format come from
 ### Routing policy and catalog
 
 Jev is asked one question per call: *which of these models is best suited to
-the work that remains?* The instruction it gets is capability-first — use the
+the work that remains?* Under the default `quality` cost policy the instruction is capability-first - use the
 strongest model that will do the work well, step down only for a step that is
 genuinely mechanical (a known-target edit, a title, a formatting pass, a routine
-tool continuation), and never pick a weaker model because it is cheaper. The
+tool continuation), and never pick a weaker model because it is cheaper
+(`balanced` and `budget` replace that last rule with a price-aware one). The
 ladder is stated per provider because Jev sees the candidates as an unordered
 map:
 
