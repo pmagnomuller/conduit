@@ -31,8 +31,9 @@ default_model = "glm-5.3"
 base_url = "https://api.deepseek.com/anthropic"
 api_key_env = "DEEPSEEK_API_KEY"
 default_model = "deepseek-v4-flash"
-# The one model EVERY quota failover request uses, whatever Claude model was
-# requested. Change it here (or CONDUIT_FAILOVER_MODEL) and restart. Jev picks
+# The one model every failover request that reaches the DeepSeek tier uses,
+# whatever Claude model was requested (with failover_provider = "glm", GLM
+# serves first through [glm.model_map]; DeepSeek only when GLM fails). Change it here (or CONDUIT_FAILOVER_MODEL) and restart. Jev picks
 # and pinned routing are unaffected; they use their own model.
 failover_model = "deepseek-v4-flash"
 # Optional: claude-* → deepseek model overrides (pinned/local-token routing). Unmapped IDs use default_model.
@@ -143,7 +144,7 @@ restricted_providers = ["glm", "deepseek"]
 classifier = true
 # Plan-first (default true): while Claude has capacity jev offers Claude models
 # only; GLM/DeepSeek never enter the candidates. When Claude is really out the
-# breaker opens and the DeepSeek failover model serves, jev bypassed.
+# breaker opens and the failover tier serves (as in auto), jev bypassed.
 plan_first = true
 
 # Candidate catalog. Omit to use the built-in default (opus/sonnet/haiku,

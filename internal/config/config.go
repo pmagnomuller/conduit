@@ -192,7 +192,8 @@ type Candidate struct {
 	Model    string `json:"model"    toml:"model"`
 	Profile  string `json:"profile"  toml:"profile"` // capability prior sent to Jev as criteria text
 	// List prices, USD per million tokens, for the decision log's cost
-	// estimate only (never sent to Jev: the policy is capability-first). 0 →
+	// estimate, and shown to Jev under the balanced and budget cost policies
+	// (never under quality, which is capability-first). 0 →
 	// fall back to the default catalog's price for the same key, if any.
 	PriceIn         float64 `json:"price_in,omitempty"          toml:"price_in"`
 	PriceOut        float64 `json:"price_out,omitempty"         toml:"price_out"`
